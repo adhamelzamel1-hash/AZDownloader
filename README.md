@@ -2,9 +2,13 @@
 
 AZ Downloader is an Android app for downloading YouTube videos and playlists as MP4 video or MP3 audio.
 
-## Download
+## Download all AZ apps
 
-**[Download the latest APK](https://github.com/adhamelzamel1-hash/AZDownloader/releases/latest/download/AZ-Downloader.apk)**
+**[Open the AZ Apps download page](https://adhamelzamel1-hash.github.io/AZDownloader/)** for AZ Downloader, AZ Auto, and future AZ apps.
+
+### AZ Downloader directly
+
+**[Download the latest AZ Downloader APK](https://github.com/adhamelzamel1-hash/AZDownloader/releases/latest/download/AZ-Downloader.apk)**
 
 - Android 7.0 or newer
 - 64-bit ARM phone (`arm64-v8a`)
