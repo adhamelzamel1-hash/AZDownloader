@@ -2,9 +2,13 @@
 
 AZ Downloader is an Android app for downloading YouTube videos and playlists as MP4 video or MP3 audio.
 
-## Download all AZ apps
+<p align="center">
+  <img src="docs/assets/az-downloader-preview.png" alt="AZ Downloader main screen after previewing a video: title, duration, MP4/MP3 switch, quality menu, save folder and skip-existing options" width="330" />
+</p>
 
-**[Open the AZ Apps download page](https://adhamelzamel1-hash.github.io/AZDownloader/)** for AZ Downloader, AZ Auto, and future AZ apps.
+## Download
+
+**[Open the AZ Apps download page](https://adhamelzamel1-hash.github.io/AZDownloader/)** for AZ Downloader, Az installer, AZ Auto, and future AZ apps.
 
 ### AZ Downloader directly
 
@@ -28,6 +32,27 @@ AZ Downloader is an Android app for downloading YouTube videos and playlists as 
 - Save to any folder you choose
 - Background download notification
 - Open completed videos directly from the app
+
+## How it works
+
+- Paste a YouTube video or playlist link and click **Preview**. The app reads the real title, thumbnail, video count, and duration from YouTube before anything is downloaded.
+- Pick **MP4** and a quality, or **MP3** and a bitrate, then choose a save folder with Android's system folder picker. The app keeps this choice, so later downloads go straight there.
+- Downloads run in a foreground service, so they keep going while the app is in the background. A notification shows progress and posts again when the batch finishes.
+- **Skip existing files** avoids downloading a video that is already in the chosen folder.
+- Each item gets its own queue entry: active downloads show progress, speed, and remaining time, and failed ones can be retried one by one.
+
+## Permissions
+
+- **Internet** — to reach YouTube.
+- **Notifications** (Android 13+ asks on first launch) — download progress and completion updates.
+- **Foreground service** — keeps downloads running while the app is in the background.
+- No broad storage permission is requested; files are written through the folder you pick in the system picker.
+
+## Troubleshooting
+
+- **Preview fails or the download stops with an extractor error** — YouTube changes regularly; install the newest release, which bundles the current downloader engine.
+- **Downloads do not appear in the folder** — check that the same folder is still selected under **Save to**, and use **Open download folder** to confirm the file location.
+- **Installation is blocked** — allow installs from your browser or file manager once, then open the APK again.
 
 ## Build
 
