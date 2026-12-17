@@ -134,6 +134,8 @@ class _DownloaderHomeState extends State<DownloaderHome> {
   bool _skipExisting = true;
   String _folderUri = '';
   String _folderLabel = 'Not selected';
+  bool _shareAutoDownload = false;
+  String? _queuedShareLink;
 
   bool get _linkBusy => _previewing || _formatBusy;
   bool get _settingsLocked => _running || _linkBusy;
@@ -201,6 +203,36 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       if (!mounted) return;
       _showError(error.message);
     }
+    if (mounted) await _drainSharedLink();
+  }
+
+  Future<void> _drainSharedLink() async {
+    final shared = await _backend.consumeSharedLink();
+    if (!mounted || shared == null || shared.trim().isEmpty) return;
+    _startSharedLink(shared);
+  }
+
+  void _startSharedLink(String raw) {
+    final link = _extractYoutubeLink(raw);
+    if (link == null) {
+      _showError('The shared text did not contain a YouTube link.');
+      return;
+    }
+    if (_previewing) {
+      _queuedShareLink = link;
+      return;
+    }
+    _urlController.text = link;
+    _shareAutoDownload = true;
+    _preview();
+  }
+
+  void _autoDownloadShared() {
+    if (_folderUri.isEmpty) {
+      _showError('Choose a download folder, then tap Download to start.');
+      return;
+    }
+    _download();
   }
 
   @override
@@ -213,6 +245,9 @@ class _DownloaderHomeState extends State<DownloaderHome> {
 
   void _handleEvent(BackendEvent event) {
     if (!mounted) return;
+    var sharedAvailable = false;
+    var startSharedDownload = false;
+    String? queuedShare;
     setState(() {
       switch (event.type) {
         case 'preview_started':
@@ -238,8 +273,15 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           final noun = playlist.kind == SourceKind.video ? 'video' : 'playlist';
           _status = _running ? 'DOWNLOADING' : '$noun ready'.toUpperCase();
           _statusColor = _running ? _accentHover : _green;
+          if (_shareAutoDownload) {
+            _shareAutoDownload = false;
+            startSharedDownload = true;
+          }
+          queuedShare = _queuedShareLink;
+          _queuedShareLink = null;
         case 'preview_error':
           _previewing = false;
+          _shareAutoDownload = false;
           if (!_running) {
             _playlist = null;
             _items = const [];
@@ -249,6 +291,8 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           _showError(
             (event.data['message'] ?? 'Could not read this link.').toString(),
           );
+          queuedShare = _queuedShareLink;
+          _queuedShareLink = null;
         case 'queue_started':
           _running = true;
           _items = _parseItems(event.data['items']);
@@ -319,8 +363,14 @@ class _DownloaderHomeState extends State<DownloaderHome> {
             (event.data['message'] ?? 'The download backend stopped.')
                 .toString(),
           );
+        case 'shared_link_available':
+          sharedAvailable = true;
       }
     });
+    if (sharedAvailable) _drainSharedLink();
+    if (startSharedDownload) _autoDownloadShared();
+    final pending = queuedShare;
+    if (pending != null) _startSharedLink(pending);
   }
 
   List<DownloadItem> _parseItems(Object? raw) {
@@ -535,7 +585,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
         backgroundColor: _card,
         title: const Text('Playlist Downloader'),
         content: const Text(
-          'Version 1.0\n\n'
+          'Version 1.1\n\n'
           'Downloads single YouTube videos and playlists as MP4 or MP3.\n'
           'YouTube may change or block downloaders; update the app if that happens.',
         ),
@@ -1206,6 +1256,15 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       ItemStatus.active => Icons.downloading,
     };
   }
+}
+
+String? _extractYoutubeLink(String text) {
+  final match = RegExp(
+    r'https?://(?:[A-Za-z0-9-]+\.)*(?:youtube\.com|youtu\.be)/[^\s]+',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (match == null) return null;
+  return match.group(0)!.replaceAll(RegExp(r'''[)\]}.,;!?>"']+$'''), '');
 }
 
 String _formatDuration(int seconds) {

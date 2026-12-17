@@ -17,10 +17,27 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private lateinit var storage: StorageAccess
     private var pendingFolderResult: MethodChannel.Result? = null
+    private var channel: MethodChannel? = null
+    private var pendingShare: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         storage = StorageAccess(applicationContext)
+        if (savedInstanceState == null) captureShare(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureShare(intent)
+    }
+
+    private fun captureShare(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val text = intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return
+        pendingShare = text
+        runOnUiThread { channel?.invokeMethod("sharedLink", null) }
     }
 
     @Deprecated("Deprecated in Java")
@@ -61,10 +78,16 @@ class MainActivity : FlutterActivity() {
             })
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
+            .also { channel = it }
             .setMethodCallHandler { call, result ->
                 try {
                     when (call.method) {
                         "initialize" -> result.success(backend.initialize())
+                        "consumeSharedLink" -> {
+                            val text = pendingShare
+                            pendingShare = null
+                            result.success(text)
+                        }
                         "snapshot" -> result.success(backend.snapshot())
                         "debugDownloadProof" -> {
                             if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) {

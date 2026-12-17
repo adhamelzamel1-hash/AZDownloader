@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -17,10 +18,79 @@ YOUTUBE_HOSTS = {
 }
 MP4_QUALITIES = ("Best available", "1080p", "720p", "480p", "360p")
 MP3_QUALITIES = ("Best available", "320 kbps", "192 kbps", "128 kbps")
+PLAYER_CLIENTS = ("tv_samsung", "web_embedded")
+CHALLENGE_ATTEMPTS = 4
+CHALLENGE_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "please sign in",
+    "page needs to be reloaded",
+    "requested format is not available",
+)
+
+
+def _is_challenge(error: BaseException) -> bool:
+    text = str(error).lower()
+    return any(marker in text for marker in CHALLENGE_MARKERS)
 
 
 class DownloadCancelled(Exception):
     pass
+
+
+class _YtdlpLog:
+    LIMIT = 200
+
+    def __init__(self) -> None:
+        self.lines: list[tuple[str, str]] = []
+
+    def clear(self) -> None:
+        self.lines.clear()
+
+    def _add(self, level: str, msg) -> None:
+        text = " ".join(str(msg or "").split())
+        if not text:
+            return
+        self.lines.append((level, text))
+        if len(self.lines) > self.LIMIT:
+            del self.lines[: len(self.lines) - self.LIMIT]
+
+    def debug(self, msg) -> None:
+        self._add("debug", msg)
+
+    def info(self, msg) -> None:
+        self._add("debug", msg)
+
+    def warning(self, msg) -> None:
+        self._add("warning", msg)
+
+    def error(self, msg) -> None:
+        self._add("error", msg)
+
+    def important(self) -> list[str]:
+        picked = [text for level, text in self.lines if level in {"warning", "error"}]
+        if picked:
+            return picked
+        return [text for _, text in self.lines[-4:]]
+
+
+def _failure_message(headline: str, log: _YtdlpLog, work_dir: Path) -> str:
+    parts = [" ".join(str(headline or "").split()) or "The download failed."]
+    details = log.important()
+    if details:
+        parts.append("yt-dlp: " + " | ".join(line[:180] for line in details[-3:]))
+    try:
+        leftovers = sorted(
+            f"{path.name} ({path.stat().st_size} bytes)"
+            for path in work_dir.iterdir()
+            if path.is_file()
+        )
+    except OSError:
+        leftovers = []
+    if leftovers:
+        parts.append("files: " + ", ".join(leftovers[-4:]))
+    message = " — ".join(parts)
+    return message[:700] + ("…" if len(message) > 700 else "")
 
 
 def runtime_version() -> str:
@@ -80,6 +150,7 @@ def _base_options(qjs: str | None) -> dict:
         "fragment_retries": 3,
         "cachedir": False,
         "noprogress": True,
+        "extractor_args": {"youtube": {"player_client": list(PLAYER_CLIENTS)}},
     }
     if qjs:
         options["js_runtimes"] = {"quickjs": {"path": qjs}}
@@ -113,7 +184,18 @@ def preview(value: str, qjs: str | None = None) -> str:
         "noplaylist": kind == "video",
     })
     with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(url, download=False)
+        info = None
+        for attempt in range(1, CHALLENGE_ATTEMPTS + 1):
+            try:
+                info = ydl.extract_info(url, download=False)
+            except Exception as error:
+                if attempt >= CHALLENGE_ATTEMPTS or not _is_challenge(error):
+                    raise
+                info = None
+            if isinstance(info, dict):
+                break
+            if attempt < CHALLENGE_ATTEMPTS:
+                time.sleep(attempt * 1.0)
     if not isinstance(info, dict):
         raise ValueError("YouTube did not return a video or playlist.")
 
@@ -157,9 +239,9 @@ def preview(value: str, qjs: str | None = None) -> str:
 def _format_selector(media_format: str, quality: str) -> str:
     if media_format == "mp3":
         if quality == "Best available":
-            return "bestaudio[ext=m4a]/bestaudio"
+            return _audio_selector() + "/best[ext=mp4]"
         bitrate = int(quality.split()[0])
-        return f"bestaudio[abr<={bitrate}]/bestaudio"
+        return f"bestaudio[abr<={bitrate}]/bestaudio/best[ext=mp4]"
     if quality == "Best available":
         return "bestvideo[ext=mp4]/bestvideo/best[ext=mp4]"
     height = int(quality[:-1])
@@ -172,6 +254,15 @@ def _format_selector(media_format: str, quality: str) -> str:
 
 def _audio_selector() -> str:
     return "bestaudio[ext=m4a]/bestaudio"
+
+
+def _is_muxed(info) -> bool:
+    if not isinstance(info, dict):
+        return False
+    return (
+        info.get("acodec") not in (None, "none")
+        and info.get("vcodec") not in (None, "none")
+    )
 
 
 def _percent(data: dict) -> float:
@@ -209,6 +300,8 @@ def download(
     work_dir = Path(directory)
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    state = {"muxed": False}
+
     def progress_hook(data: dict) -> None:
         if cancel.get():
             raise DownloadCancelled()
@@ -224,29 +317,73 @@ def download(
         elif status == "finished":
             emit.emit("download", 80.0, 0.0, 0, "Processing")
 
+    log = _YtdlpLog()
     options = _base_options(qjs)
     options.update({
+        "logger": log,
+        "retries": 5,
         "noplaylist": True,
         "outtmpl": str(work_dir / "media.%(format_id)s.%(ext)s"),
         "continuedl": True,
         "overwrites": False,
         "progress_hooks": [progress_hook],
         "restrictfilenames": True,
-        "trim_file_name": 120,
     })
-    selectors = [_format_selector(media_format, quality)]
-    if media_format == "mp4":
-        selectors.append(_audio_selector())
-    for selector in selectors:
-        if cancel.get():
-            raise DownloadCancelled()
-        options["format"] = selector
-        with yt_dlp.YoutubeDL(options) as ydl:
-            ydl.download([video_url])
+    if media_format == "mp3":
+        plans = [[_format_selector("mp3", quality)]]
+    else:
+        # Audio first: each pass lands on whichever formats YouTube offered.
+        # If only muxed (web_embedded) streams survive the challenge retries,
+        # the fallback plan grabs a single muxed file and the video pass is
+        # skipped; otherwise the video pass may still get a muxed file that
+        # Kotlin merges with the audio-only file.
+        plans = [
+            [_audio_selector(), _format_selector("mp4", quality)],
+            ["best[ext=mp4]/best"],
+        ]
+    for plan_index, plan in enumerate(plans):
+        failed = False
+        for selector in plan:
+            if state["muxed"]:
+                break
+            if cancel.get():
+                raise DownloadCancelled()
+            options["format"] = selector
+            failure = None
+            result = None
+            for attempt in range(1, CHALLENGE_ATTEMPTS + 1):
+                if cancel.get():
+                    raise DownloadCancelled()
+                log.clear()
+                try:
+                    with yt_dlp.YoutubeDL(options) as ydl:
+                        result = ydl.extract_info(video_url, download=True)
+                    failure = None
+                    break
+                except Exception as error:
+                    if cancel.get() or isinstance(error, DownloadCancelled):
+                        raise DownloadCancelled() from error
+                    failure = error
+                    if attempt >= CHALLENGE_ATTEMPTS or not _is_challenge(error):
+                        break
+                    time.sleep(attempt * 1.0)
+            if failure is not None:
+                headline = str(failure) or type(failure).__name__
+                error = RuntimeError(_failure_message(headline, log, work_dir))
+                if _is_challenge(failure) and plan_index < len(plans) - 1:
+                    failed = True
+                    break
+                raise error from failure
+            if _is_muxed(result):
+                state["muxed"] = True
+        if not failed:
+            break
     files = [
         str(path) for path in work_dir.glob("media.*")
         if path.is_file() and not path.name.endswith((".part", ".ytdl", ".tmp"))
     ]
     if not files:
-        raise RuntimeError("The download finished without creating a media file.")
+        raise RuntimeError(
+            _failure_message("The download finished without creating a media file.", log, work_dir)
+        )
     return json.dumps({"files": files}, ensure_ascii=False)

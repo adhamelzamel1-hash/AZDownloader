@@ -13,16 +13,20 @@ void main() {
   StreamController<Map<String, Object?>>? nativeEvents;
   Map<String, Object?> backendSnapshot = {};
   final methodCalls = <MethodCall>[];
+  final sharedLinks = <String>[];
 
   setUp(() {
     backendSnapshot = {};
     methodCalls.clear();
+    sharedLinks.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(methodChannel, (call) async {
           methodCalls.add(call);
           switch (call.method) {
             case 'initialize':
               return {'ready': true};
+            case 'consumeSharedLink':
+              return sharedLinks.isEmpty ? null : sharedLinks.removeAt(0);
             case 'savedFolder':
               return {
                 'uri': 'content://tree/primary%3ADownload',
@@ -260,6 +264,103 @@ void main() {
 
     expect(find.text('0 of 2 videos complete'), findsOneWidget);
     expect(find.text('Second video'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('shared YouTube link previews and starts downloading', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    Map<String, Object?> playlist([
+      String id = 'jNQXAC9IVRw',
+      String title = 'Me at the zoo',
+    ]) => {
+      'playlist_id': id,
+      'title': title,
+      'uploader': 'jawed',
+      'kind': 'video',
+      'videos': [
+        {
+          'video_id': id,
+          'title': title,
+          'url': 'https://www.youtube.com/watch?v=$id',
+          'duration': 19,
+        },
+      ],
+    };
+
+    Future<void> emitPreviewAndSettle([Map<String, Object?>? data]) async {
+      await tester.runAsync(() async {
+        nativeEvents!.add({
+          'type': 'preview_done',
+          'data': {'playlist': data ?? playlist()},
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    sharedLinks.add('Me at the zoo https://youtu.be/jNQXAC9IVRw?si=abc123');
+    await tester.pumpWidget(const PlaylistDownloaderApp());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(
+      methodCalls.where((call) => call.method == 'preview').single.arguments,
+      {'value': 'https://youtu.be/jNQXAC9IVRw?si=abc123'},
+    );
+
+    await emitPreviewAndSettle();
+
+    var startCall = methodCalls.singleWhere(
+      (call) => call.method == 'startDownload',
+    );
+    var arguments = Map<String, Object?>.from(
+      startCall.arguments as Map<Object?, Object?>,
+    );
+    expect(
+      (arguments['playlist'] as Map<Object?, Object?>)['playlist_id'],
+      'jNQXAC9IVRw',
+    );
+    expect(arguments['format'], 'mp4');
+    expect(arguments['quality'], 'Best available');
+    expect(arguments['skip_existing'], true);
+
+    sharedLinks.add('Another video https://www.youtube.com/watch?v=l5OZu-IrXpw');
+    await tester.runAsync(() async {
+      await TestDefaultBinaryMessengerBinding
+          .instance
+          .defaultBinaryMessenger
+          .handlePlatformMessage(
+            methodChannel.name,
+            const StandardMethodCodec().encodeMethodCall(
+              const MethodCall('sharedLink'),
+            ),
+            (_) {},
+          );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(
+      methodCalls.where((call) => call.method == 'preview').last.arguments,
+      {'value': 'https://www.youtube.com/watch?v=l5OZu-IrXpw'},
+    );
+    await emitPreviewAndSettle(playlist('l5OZu-IrXpw', 'Another video'));
+    startCall = methodCalls.lastWhere((call) => call.method == 'startDownload');
+    arguments = Map<String, Object?>.from(
+      startCall.arguments as Map<Object?, Object?>,
+    );
+    expect(
+      (arguments['playlist'] as Map<Object?, Object?>)['playlist_id'],
+      'l5OZu-IrXpw',
+    );
     expect(tester.takeException(), isNull);
   });
 

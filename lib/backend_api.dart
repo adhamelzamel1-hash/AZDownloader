@@ -38,6 +38,12 @@ class DownloaderBackend {
 
   Future<void> attach() async {
     await _subscription?.cancel();
+    _methodChannel.setMethodCallHandler((call) async {
+      if (call.method == 'sharedLink' && !_events.isClosed) {
+        _events.add(const BackendEvent('shared_link_available', {}));
+      }
+      return null;
+    });
     _subscription = _eventChannel.receiveBroadcastStream().listen(
       (dynamic event) {
         if (event is! Map) return;
@@ -123,7 +129,21 @@ class DownloaderBackend {
 
   Future<void> openFile(String uri) => _invoke('openFile', {'uri': uri});
 
+  Future<String?> consumeSharedLink() async {
+    try {
+      final result = await _methodChannel.invokeMethod<Object?>(
+        'consumeSharedLink',
+      );
+      return result is String ? result : null;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
   Future<void> dispose() async {
+    _methodChannel.setMethodCallHandler(null);
     await _subscription?.cancel();
     _subscription = null;
     await _events.close();

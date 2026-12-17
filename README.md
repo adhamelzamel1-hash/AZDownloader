@@ -21,6 +21,7 @@ AZ Downloader is an Android app for downloading YouTube videos and playlists as 
 ## Features
 
 - Supports YouTube videos and playlists
+- Share a YouTube link from the YouTube app and the download starts by itself
 - MP4 video and MP3 audio
 - Real title, video count, and duration preview
 - Choose video quality or MP3 bitrate
@@ -37,6 +38,7 @@ AZ Downloader is an Android app for downloading YouTube videos and playlists as 
 
 - Paste a YouTube video or playlist link and click **Preview**. The app reads the real title, thumbnail, video count, and duration from YouTube before anything is downloaded.
 - Pick **MP4** and a quality, or **MP3** and a bitrate, then choose a save folder with Android's system folder picker. The app keeps this choice, so later downloads go straight there.
+- You can also skip all of that: in the YouTube app tap **Share** and pick **Playlist Downloader**. The app reads the shared link and starts downloading right away using your saved folder, format, and quality. If the video is already downloading, the shared video joins the queue. If you have not chosen a folder yet, the video loads and the app asks you to choose one.
 - Downloads run in a foreground service, so they keep going while the app is in the background. A notification shows progress and posts again when the batch finishes.
 - **Skip existing files** avoids downloading a video that is already in the chosen folder.
 - Each item gets its own queue entry: active downloads show progress, speed, and remaining time, and failed ones can be retried one by one.
