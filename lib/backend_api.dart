@@ -119,6 +119,11 @@ class DownloaderBackend {
 
   Future<void> cancel() => _invoke('cancel');
 
+  Future<void> removeItem(int index) => _invoke('removeItem', {'index': index});
+
+  Future<void> setWifiOnly(bool enabled) =>
+      _invoke('setWifiOnly', {'enabled': enabled});
+
   Future<void> retryFailed() => _invoke('retryFailed');
 
   Future<Map<String, Object?>> chooseFolder() => _invoke('chooseFolder');

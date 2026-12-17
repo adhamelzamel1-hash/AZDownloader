@@ -120,6 +120,14 @@ class MainActivity : FlutterActivity() {
                             backend.cancel()
                             result.success(null)
                         }
+                        "removeItem" -> {
+                            val index = call.argument<Int>("index") ?: -1
+                            result.success(backend.removeItem(index))
+                        }
+                        "setWifiOnly" -> {
+                            val enabled = call.argument<Boolean>("enabled") ?: false
+                            result.success(backend.setWifiOnly(enabled))
+                        }
                         "retryFailed" -> {
                             backend.retryFailed()
                             result.success(null)

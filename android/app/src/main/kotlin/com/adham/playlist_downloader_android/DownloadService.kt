@@ -66,6 +66,11 @@ class DownloadService : Service() {
                 val total = (data["total"] as? Number)?.toInt() ?: 1
                 activeTitle = "Downloading $total ${if (total == 1) "video" else "videos"}"
             }
+            "item_removed" -> {
+                val remaining = (data["items"] as? List<*>)?.size ?: 0
+                if (remaining == 0) return
+                activeTitle = "Downloading $remaining ${if (remaining == 1) "video" else "videos"}"
+            }
             "item_update" -> {
                 val status = data["status"]?.toString()
                 val video = data["video"] as? Map<*, *>

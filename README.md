@@ -28,7 +28,9 @@ AZ Downloader is an Android app for downloading YouTube videos and playlists as 
 - Queue more videos while a download is running
 - Live progress, speed, and remaining time
 - Skip videos that already exist
-- Cancel active and waiting downloads
+- Cancel or remove any active or queued item
+- Finished downloads clear themselves from the queue
+- Wi-Fi only option so downloads never use mobile data
 - Retry failed videos
 - Save to any folder you choose
 - Background download notification
@@ -41,7 +43,8 @@ AZ Downloader is an Android app for downloading YouTube videos and playlists as 
 - You can also skip all of that: in the YouTube app tap **Share** and pick **Playlist Downloader**. The app reads the shared link and starts downloading right away using your saved folder, format, and quality. If the video is already downloading, the shared video joins the queue. If you have not chosen a folder yet, the video loads and the app asks you to choose one.
 - Downloads run in a foreground service, so they keep going while the app is in the background. A notification shows progress and posts again when the batch finishes.
 - **Skip existing files** avoids downloading a video that is already in the chosen folder.
-- Each item gets its own queue entry: active downloads show progress, speed, and remaining time, and failed ones can be retried one by one.
+- **Wi-Fi only** blocks every download while the phone is on mobile data. If Wi-Fi drops during a download, the affected videos stop and are marked failed; connect to Wi-Fi and tap **Retry failed** to finish them.
+- Each item gets its own queue entry: active downloads show progress, speed, and remaining time. Tap the **×** on an item to cancel and remove it, even while it is downloading. Completed videos leave the queue on their own a moment after they finish, and failed ones can be retried.
 
 ## Permissions
 

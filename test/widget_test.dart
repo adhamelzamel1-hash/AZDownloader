@@ -419,4 +419,211 @@ void main() {
     expect(openCall.arguments, {'uri': outputUri});
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('removes queued items and clears finished ones automatically', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    Map<String, Object?> video(String id, String title) => {
+      'video_id': id,
+      'title': title,
+      'url': 'https://www.youtube.com/watch?v=$id',
+      'duration': 120,
+    };
+    Map<String, Object?> item(
+      int index,
+      String id,
+      String title,
+      String status,
+    ) => {
+      'index': index,
+      'video': video(id, title),
+      'status': status,
+      'progress': status == 'active' ? 42.0 : 0.0,
+      'phase': status == 'active'
+          ? 'Downloading'
+          : status == 'completed'
+          ? 'Completed'
+          : 'Waiting',
+    };
+    final first = item(1, 'first', 'First video', 'active');
+    final second = item(2, 'second', 'Second video', 'pending');
+    backendSnapshot = {
+      'running': true,
+      'previewing': false,
+      'playlist': {
+        'playlist_id': 'mix',
+        'title': 'Mix',
+        'uploader': 'Test',
+        'kind': 'playlist',
+        'videos': [video('first', 'First video'), video('second', 'Second video')],
+      },
+      'items': [first, second],
+    };
+
+    await tester.pumpWidget(const PlaylistDownloaderApp());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(find.text('First video'), findsOneWidget);
+    expect(find.text('Second video'), findsOneWidget);
+    expect(find.text('0 of 2 videos complete'), findsOneWidget);
+    expect(find.byTooltip('Cancel and remove'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Remove from queue'));
+    await tester.pump();
+    final removeCall = methodCalls.singleWhere(
+      (call) => call.method == 'removeItem',
+    );
+    expect(removeCall.arguments, {'index': 2});
+
+    await tester.runAsync(() async {
+      nativeEvents!.add({
+        'type': 'item_removed',
+        'data': {
+          'index': 2,
+          'items': [first],
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('Second video'), findsNothing);
+    expect(find.text('0 of 1 video complete'), findsOneWidget);
+
+    await tester.runAsync(() async {
+      nativeEvents!.add({
+        'type': 'item_update',
+        'data': {
+          ...first,
+          'status': 'completed',
+          'progress': 100.0,
+          'phase': 'Completed',
+          'output_uri': 'content://documents/first.mp4',
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('1 of 1 video complete'), findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
+
+    await tester.runAsync(() async {
+      nativeEvents!.add({
+        'type': 'item_removed',
+        'data': {'index': 1, 'items': <Object?>[]},
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('First video'), findsNothing);
+    expect(
+      find.text('Preview a video or playlist to see its videos here.'),
+      findsOneWidget,
+    );
+    expect(find.text('1 of 1 video complete'), findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
+
+    await tester.runAsync(() async {
+      nativeEvents!.add({
+        'type': 'queue_done',
+        'data': {'completed': 1},
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('COMPLETED'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('drops a previewed item from the list before downloading', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    Map<String, Object?> video(String id, String title) => {
+      'video_id': id,
+      'title': title,
+      'url': 'https://www.youtube.com/watch?v=$id',
+      'duration': 60,
+    };
+
+    await tester.pumpWidget(const PlaylistDownloaderApp());
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      nativeEvents!.add({
+        'type': 'preview_done',
+        'data': {
+          'playlist': {
+            'playlist_id': 'mix',
+            'title': 'Mix',
+            'uploader': 'Test',
+            'kind': 'playlist',
+            'videos': [
+              video('first', 'First video'),
+              video('second', 'Second video'),
+            ],
+          },
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.text('0 of 2 videos complete'), findsOneWidget);
+    expect(find.byTooltip('Remove from queue'), findsNWidgets(2));
+
+    await tester.tap(find.byTooltip('Remove from queue').first);
+    await tester.pumpAndSettle();
+
+    expect(find.text('First video'), findsNothing);
+    expect(find.text('Second video'), findsOneWidget);
+    expect(find.text('0 of 1 video complete'), findsOneWidget);
+    expect(
+      methodCalls.where((call) => call.method == 'removeItem'),
+      isEmpty,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('toggles Wi-Fi only through the backend', (tester) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    backendSnapshot = {'running': false, 'previewing': false, 'wifi_only': true};
+
+    await tester.pumpWidget(const PlaylistDownloaderApp());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    final wifiSwitch = find.byType(Switch).last;
+    expect(tester.widget<Switch>(wifiSwitch).value, isTrue);
+
+    await tester.tap(wifiSwitch);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final wifiCall = methodCalls.singleWhere(
+      (call) => call.method == 'setWifiOnly',
+    );
+    expect(wifiCall.arguments, {'enabled': false});
+    expect(tester.widget<Switch>(wifiSwitch).value, isFalse);
+    expect(tester.takeException(), isNull);
+  });
 }

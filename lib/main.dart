@@ -132,6 +132,10 @@ class _DownloaderHomeState extends State<DownloaderHome> {
   MediaFormat _format = MediaFormat.mp4;
   String _quality = 'Best available';
   bool _skipExisting = true;
+  bool _wifiOnly = false;
+  int _batchTotal = 0;
+  int _batchComplete = 0;
+  bool _batchDone = false;
   String _folderUri = '';
   String _folderLabel = 'Not selected';
   bool _shareAutoDownload = false;
@@ -169,6 +173,11 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       setState(() {
         _folderUri = (folder['uri'] ?? '').toString();
         _folderLabel = (folder['label'] ?? 'Not selected').toString();
+        _wifiOnly = snapshot['wifi_only'] == true;
+        _batchTotal = restoredItems.length;
+        _batchComplete = restoredItems
+            .where((item) => _isFinishedStatus(item.status))
+            .length;
         _playlist = wasRunning ? null : restoredPlaylist;
         _items = restoredItems;
         _running = wasRunning;
@@ -255,6 +264,9 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           if (!_running) {
             _playlist = null;
             _items = const [];
+            _batchTotal = 0;
+            _batchComplete = 0;
+            _batchDone = false;
             _status = 'READING LINK';
             _statusColor = _accentHover;
           }
@@ -269,6 +281,9 @@ class _DownloaderHomeState extends State<DownloaderHome> {
               for (var index = 0; index < playlist.videos.length; index++)
                 DownloadItem(index: index + 1, video: playlist.videos[index]),
             ];
+            _batchTotal = _items.length;
+            _batchComplete = 0;
+            _batchDone = false;
           }
           final noun = playlist.kind == SourceKind.video ? 'video' : 'playlist';
           _status = _running ? 'DOWNLOADING' : '$noun ready'.toUpperCase();
@@ -285,6 +300,9 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           if (!_running) {
             _playlist = null;
             _items = const [];
+            _batchTotal = 0;
+            _batchComplete = 0;
+            _batchDone = false;
             _status = 'PREVIEW FAILED';
             _statusColor = _red;
           }
@@ -296,15 +314,22 @@ class _DownloaderHomeState extends State<DownloaderHome> {
         case 'queue_started':
           _running = true;
           _items = _parseItems(event.data['items']);
+          _batchTotal = _items.length;
+          _batchComplete = 0;
+          _batchDone = false;
           _status = 'DOWNLOADING';
           _statusColor = _accentHover;
         case 'items_added':
           _running = true;
-          _items = _parseItems(event.data['items']);
+          final addedItems = _parseItems(event.data['items']);
+          final added = addedItems.length - _items.length;
+          if (added > 0) _batchTotal += added;
+          _items = addedItems;
           _status = 'DOWNLOADING';
           _statusColor = _accentHover;
         case 'retry_started':
           _running = true;
+          _batchDone = false;
           final indexes = _indexesFrom(event.data['items']);
           _items = [
             for (final item in _items)
@@ -324,39 +349,48 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           _statusColor = _amber;
         case 'item_update':
           final updated = DownloadItem.fromMap(event.data);
+          DownloadItem? previous;
+          for (final item in _items) {
+            if (item.index == updated.index) {
+              previous = item;
+              break;
+            }
+          }
+          if (previous != null &&
+              _isFinishedStatus(updated.status) &&
+              !_isFinishedStatus(previous.status)) {
+            _batchComplete += 1;
+          }
           _items = [
             for (final item in _items)
               if (item.index == updated.index) updated else item,
           ];
+        case 'item_removed':
+          final removedIndex = (event.data['index'] as num?)?.toInt();
+          DownloadItem? removed;
+          for (final item in _items) {
+            if (item.index == removedIndex) {
+              removed = item;
+              break;
+            }
+          }
+          if (removed != null && !_isFinishedStatus(removed.status)) {
+            _batchTotal = math.max(_batchComplete, _batchTotal - 1);
+          }
+          _items = _parseItems(event.data['items']);
+          if (_batchDone) _refreshDoneStatus();
         case 'cancel_requested':
           _status = 'CANCELLING';
           _statusColor = _amber;
         case 'queue_done':
           _running = false;
-          final failed = _items
-              .where((item) => item.status == ItemStatus.failed)
-              .length;
-          final completed = _items
-              .where(
-                (item) =>
-                    item.status == ItemStatus.completed ||
-                    item.status == ItemStatus.skipped,
-              )
-              .length;
-          if (failed > 0) {
-            _status = '$failed FAILED';
-            _statusColor = _red;
-          } else if (completed == _items.length && _items.isNotEmpty) {
-            _status = 'COMPLETED';
-            _statusColor = _green;
-          } else {
-            _status = 'CANCELLED';
-            _statusColor = _muted;
-          }
+          _batchDone = true;
+          _refreshDoneStatus();
         case 'engine_error':
           _running = false;
           _previewing = false;
           _formatBusy = false;
+          _batchDone = false;
           _status = 'BACKEND ERROR';
           _statusColor = _red;
           _showError(
@@ -379,6 +413,25 @@ class _DownloaderHomeState extends State<DownloaderHome> {
         .whereType<Map>()
         .map((item) => DownloadItem.fromMap(item))
         .toList(growable: false);
+  }
+
+  bool _isFinishedStatus(ItemStatus status) =>
+      status == ItemStatus.completed || status == ItemStatus.skipped;
+
+  void _refreshDoneStatus() {
+    final failed = _items
+        .where((item) => item.status == ItemStatus.failed)
+        .length;
+    if (failed > 0) {
+      _status = '$failed FAILED';
+      _statusColor = _red;
+    } else if (_batchTotal > 0 && _batchComplete == _batchTotal) {
+      _status = 'COMPLETED';
+      _statusColor = _green;
+    } else {
+      _status = 'CANCELLED';
+      _statusColor = _muted;
+    }
   }
 
   Set<int> _indexesFrom(Object? raw) {
@@ -511,7 +564,9 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           _statusColor = _accentHover;
         } else {
           _running = false;
-          _status = 'DOWNLOAD FAILED';
+          _status = error.message.startsWith('Wi-Fi only')
+              ? 'WI-FI ONLY'
+              : 'DOWNLOAD FAILED';
           _statusColor = _red;
         }
       });
@@ -525,6 +580,50 @@ class _DownloaderHomeState extends State<DownloaderHome> {
     try {
       await _backend.cancel();
     } on BackendException catch (error) {
+      _showError(error.message);
+    }
+  }
+
+  Future<void> _removeItem(DownloadItem item) async {
+    final playlist = _playlist;
+    if (!_running &&
+        playlist != null &&
+        _items.isNotEmpty &&
+        _items.every((entry) => entry.status == ItemStatus.pending)) {
+      final position = _items.indexWhere((entry) => entry.index == item.index);
+      if (position < 0) return;
+      final videos = [...playlist.videos]..removeAt(position);
+      setState(() {
+        _playlist = PlaylistInfo(
+          playlistId: playlist.playlistId,
+          title: playlist.title,
+          uploader: playlist.uploader,
+          videos: videos,
+          kind: playlist.kind,
+          unavailableCount: playlist.unavailableCount,
+        );
+        _items = [
+          for (var index = 0; index < videos.length; index++)
+            DownloadItem(index: index + 1, video: videos[index]),
+        ];
+        _batchTotal = _items.length;
+      });
+      return;
+    }
+    try {
+      await _backend.removeItem(item.index);
+    } on BackendException catch (error) {
+      _showError(error.message);
+    }
+  }
+
+  Future<void> _setWifiOnly(bool value) async {
+    setState(() => _wifiOnly = value);
+    try {
+      await _backend.setWifiOnly(value);
+    } on BackendException catch (error) {
+      if (!mounted) return;
+      setState(() => _wifiOnly = !value);
       _showError(error.message);
     }
   }
@@ -585,7 +684,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
         backgroundColor: _card,
         title: const Text('Playlist Downloader'),
         content: const Text(
-          'Version 1.1\n\n'
+          'Version 1.2\n\n'
           'Downloads single YouTube videos and playlists as MP4 or MP3.\n'
           'YouTube may change or block downloaders; update the app if that happens.',
         ),
@@ -907,6 +1006,28 @@ class _DownloaderHomeState extends State<DownloaderHome> {
               ),
             ],
           ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Wi-Fi only',
+                      style: TextStyle(color: _text, fontSize: 12),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      'Never download using mobile data',
+                      style: TextStyle(color: _muted, fontSize: 10),
+                    ),
+                  ],
+                ),
+              ),
+              Switch(value: _wifiOnly, onChanged: _setWifiOnly),
+            ],
+          ),
           const SizedBox(height: 8),
           FilledButton.icon(
             onPressed: _linkBusy || _startingDownload || playlist == null
@@ -957,29 +1078,22 @@ class _DownloaderHomeState extends State<DownloaderHome> {
   }
 
   Widget _buildQueue() {
-    final total = _items.length;
-    final complete = _items
-        .where(
-          (item) =>
-              item.status == ItemStatus.completed ||
-              item.status == ItemStatus.skipped,
-        )
-        .length;
+    final total = _batchTotal;
+    final complete = _batchComplete;
     final noun = total == 1 ? 'video' : 'videos';
+    final remainingWeight = _items.fold<double>(
+      0,
+      (sum, item) =>
+          sum +
+          (_isFinishedStatus(item.status)
+              ? 0
+              : item.status == ItemStatus.active
+              ? math.max(0, math.min(1, item.progress / 100))
+              : 0),
+    );
     final weightedProgress = total == 0
         ? 0.0
-        : _items.fold<double>(
-                0,
-                (sum, item) =>
-                    sum +
-                    (item.status == ItemStatus.completed ||
-                            item.status == ItemStatus.skipped
-                        ? 1
-                        : item.status == ItemStatus.active
-                        ? math.max(0, math.min(1, item.progress / 100))
-                        : 0),
-              ) /
-              total;
+        : math.min(1.0, (complete + remainingWeight) / total);
 
     return _panel(
       padding: const EdgeInsets.fromLTRB(14, 16, 14, 14),
@@ -1037,7 +1151,8 @@ class _DownloaderHomeState extends State<DownloaderHome> {
                 shrinkWrap: true,
                 itemCount: _items.length,
                 separatorBuilder: (_, _) => const SizedBox(height: 8),
-                itemBuilder: (context, index) => _buildItem(_items[index]),
+                itemBuilder: (context, index) =>
+                    _buildItem(_items[index], index + 1),
               ),
             ),
           const SizedBox(height: 12),
@@ -1086,7 +1201,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
     return math.max(280.0, media.height - 220);
   }
 
-  Widget _buildItem(DownloadItem item) {
+  Widget _buildItem(DownloadItem item, int position) {
     final color = _itemStatusColor(item.status);
     final progress = item.progress < 0
         ? null
@@ -1144,7 +1259,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
                     Text(
                       [
                         if (_playlist?.kind != SourceKind.video)
-                          'Video ${item.index} of ${_items.length}',
+                          'Video $position of ${_items.length}',
                         if (item.video.duration > 0)
                           _formatDuration(item.video.duration),
                       ].join('  •  '),
@@ -1152,6 +1267,16 @@ class _DownloaderHomeState extends State<DownloaderHome> {
                     ),
                   ],
                 ),
+              ),
+              IconButton(
+                onPressed: () => _removeItem(item),
+                icon: const Icon(Icons.close, size: 18, color: _muted),
+                tooltip: item.status == ItemStatus.active
+                    ? 'Cancel and remove'
+                    : 'Remove from queue',
+                padding: EdgeInsets.zero,
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
               ),
             ],
           ),

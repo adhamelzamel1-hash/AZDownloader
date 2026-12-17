@@ -1,6 +1,8 @@
 package com.adham.playlist_downloader_android
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -11,12 +13,19 @@ import io.flutter.plugin.common.EventChannel
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+private const val KEY_WIFI_ONLY = "wifi_only"
+private const val AUTO_REMOVE_DELAY_MS = 2000L
+private const val WIFI_ONLY_MESSAGE =
+    "Wi-Fi only is on. Connect to Wi-Fi to download, or turn off Wi-Fi only to use mobile data."
 
 interface ProgressEmitter {
     fun emit(stage: String, progress: Double, speed: Double, eta: Int, phase: String)
@@ -32,11 +41,16 @@ class DownloaderBackend(context: Context) {
     private val qjsPath = "${appContext.applicationInfo.nativeLibraryDir}/libqjs.so"
 
     private val stateLock = Any()
+    private val connectivity = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val settings = appContext.getSharedPreferences("downloader_settings", Context.MODE_PRIVATE)
+    @Volatile private var wifiOnly = settings.getBoolean(KEY_WIFI_ONLY, false)
+    private val removedItems: MutableSet<Int> = Collections.newSetFromMap(ConcurrentHashMap())
     private val running = AtomicBoolean(false)
     private val previewing = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
     private val ffmpegSessionId = AtomicLong(0)
     private val activeBatches = AtomicInteger(0)
+    private var nextItemIndex = 1
     private var activeFormat = "mp4"
     private var activeQuality = "Best available"
     private var activeFolderUri: Uri? = null
@@ -72,8 +86,24 @@ class DownloaderBackend(context: Context) {
             "previewing" to previewing.get(),
             "playlist" to playlist?.toMap(),
             "items" to items.map { it.toMap() },
+            "wifi_only" to wifiOnly,
         )
     }
+
+    fun setWifiOnly(enabled: Boolean): Map<String, Any?> {
+        wifiOnly = enabled
+        settings.edit().putBoolean(KEY_WIFI_ONLY, enabled).apply()
+        return mapOf("wifi_only" to enabled)
+    }
+
+    private fun isUnmetered(): Boolean {
+        val network = connectivity.activeNetwork ?: return false
+        val capabilities = connectivity.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    private fun wifiBlocked(): Boolean = wifiOnly && !isUnmetered()
 
     fun preview(value: String) {
         if (previewing.get()) throw IllegalStateException("Please wait for the current preview to finish.")
@@ -96,6 +126,7 @@ class DownloaderBackend(context: Context) {
     }
 
     fun startDownload(arguments: Map<String, Any?>) {
+        if (wifiBlocked()) throw IllegalStateException(WIFI_ONLY_MESSAGE)
         val rawPlaylist = arguments["playlist"] as? Map<*, *>
             ?: throw IllegalArgumentException("Preview a video or playlist before downloading.")
         val selected = playlistFromMap(rawPlaylist)
@@ -120,7 +151,8 @@ class DownloaderBackend(context: Context) {
                     throw IllegalStateException("Folder access expired. Choose the folder again.")
                 }
                 selected.skipExisting = activeSkipExisting
-                val startIndex = items.size + 1
+                val startIndex = nextItemIndex
+                nextItemIndex += selected.videos.size
                 val newItems = selected.videos.mapIndexed { index, video ->
                     Item(startIndex + index, video)
                 }
@@ -148,7 +180,9 @@ class DownloaderBackend(context: Context) {
                 selected.lastFormat = requestedFormat
                 selected.lastQuality = requestedQuality
                 playlist = selected
+                removedItems.clear()
                 items = selected.videos.mapIndexed { index, video -> Item(index + 1, video) }
+                nextItemIndex = items.size + 1
                 cancelRequested.set(false)
                 activeFormat = requestedFormat
                 activeQuality = requestedQuality
@@ -190,10 +224,29 @@ class DownloaderBackend(context: Context) {
         emit("cancel_requested", emptyMap())
     }
 
+    fun removeItem(index: Int): Map<String, Any?> {
+        val remaining: List<Map<String, Any?>>
+        val wasActive: Boolean
+        synchronized(stateLock) {
+            val item = items.firstOrNull { it.index == index } ?: return emptyMap()
+            wasActive = item.status == Item.Status.ACTIVE
+            items = items.filter { it.index != index }
+            removedItems.add(index)
+            remaining = items.map { it.toMap() }
+        }
+        if (wasActive) {
+            val sessionId = ffmpegSessionId.get()
+            if (sessionId != 0L) FFmpegKit.cancel(sessionId)
+        }
+        emit("item_removed", mapOf("index" to index, "items" to remaining))
+        return mapOf("removed" to true)
+    }
+
     fun retryFailed() {
         val batch: List<QueuedItem>
         synchronized(stateLock) {
             if (running.get()) throw IllegalStateException("A download is already running.")
+            if (wifiBlocked()) throw IllegalStateException(WIFI_ONLY_MESSAGE)
             val failed = items.filter { it.status == Item.Status.FAILED }
             if (failed.isEmpty()) throw IllegalStateException("There are no failed videos to retry.")
             val current = playlist ?: throw IllegalStateException("Preview a video or playlist first.")
@@ -247,7 +300,7 @@ class DownloaderBackend(context: Context) {
                 }
                 val mp4Dir = File(root, "mp4_source").apply { mkdirs() }
                 val mp3Dir = File(root, "mp3_source").apply { mkdirs() }
-                val item = Item(1, Video(url, "Backend proof", url, 0))
+                val item = Item(0, Video(url, "Backend proof", url, 0))
                 val emitter = object : ProgressEmitter {
                     override fun emit(
                         stage: String,
@@ -307,12 +360,18 @@ class DownloaderBackend(context: Context) {
         }
     }
 
+    private inner class ItemCancel(private val itemIndex: Int) {
+        fun get(): Boolean =
+            cancelRequested.get() || removedItems.contains(itemIndex) || wifiBlocked()
+    }
+
     private fun downloadFiles(
         url: String,
         directory: File,
         format: String,
         quality: String,
         emitter: ProgressEmitter,
+        cancel: Any = cancelRequested,
     ): List<File> {
         val result = pythonModule.callAttr(
             "download",
@@ -321,7 +380,7 @@ class DownloaderBackend(context: Context) {
             format,
             quality,
             qjsPath,
-            cancelRequested,
+            cancel,
             emitter,
         ).toString()
         val filesJson = JSONObject(result).getJSONArray("files")
@@ -338,6 +397,7 @@ class DownloaderBackend(context: Context) {
         }
         try {
             for (entry in batch) {
+                if (removedItems.contains(entry.item.index)) continue
                 if (cancelRequested.get()) {
                     markCancelled(entry.item)
                     continue
@@ -364,10 +424,28 @@ class DownloaderBackend(context: Context) {
     }
 
     private fun markCancelled(item: Item) {
+        if (removedItems.contains(item.index)) return
         item.status = Item.Status.CANCELLED
         item.phase = "Cancelled"
         replaceItem(item)
         emit("item_update", item.toMap())
+    }
+
+    private fun scheduleAutoRemove(item: Item) {
+        if (removedItems.contains(item.index)) return
+        if (item.status != Item.Status.COMPLETED && item.status != Item.Status.SKIPPED) return
+        mainHandler.postDelayed({ removeFinished(item.index) }, AUTO_REMOVE_DELAY_MS)
+    }
+
+    private fun removeFinished(index: Int) {
+        val remaining: List<Map<String, Any?>>
+        synchronized(stateLock) {
+            val item = items.firstOrNull { it.index == index } ?: return
+            if (item.status != Item.Status.COMPLETED && item.status != Item.Status.SKIPPED) return
+            items = items.filter { it.index != index }
+            remaining = items.map { it.toMap() }
+        }
+        emit("item_removed", mapOf("index" to index, "items" to remaining))
     }
 
     private fun replaceItem(item: Item) {
@@ -385,6 +463,7 @@ class DownloaderBackend(context: Context) {
         val filename = outputFilename(selected, item, entry.fileIndex, format)
         var itemDir: File? = null
         try {
+            if (removedItems.contains(item.index)) return
             if (cancelRequested.get()) throw InterruptedException("Cancelled")
             val existing = storage.fileExists(folderUri, filename)
             if (existing != null && existing.size > 0 && selected.skipExisting) {
@@ -392,9 +471,9 @@ class DownloaderBackend(context: Context) {
                 item.progress = 100.0
                 item.phase = "Already exists"
                 item.outputUri = existing.uri.toString()
-                replaceItem(item)
                 return
             }
+            if (wifiBlocked()) throw IllegalStateException(WIFI_ONLY_MESSAGE)
 
             val directory = File(workRoot, "item_${item.index}_${System.currentTimeMillis()}").apply { mkdirs() }
             itemDir = directory
@@ -412,7 +491,7 @@ class DownloaderBackend(context: Context) {
                     eta: Int,
                     phase: String,
                 ) {
-                    if (cancelRequested.get()) return
+                    if (cancelRequested.get() || removedItems.contains(item.index) || wifiBlocked()) return
                     item.progress = progress
                     item.speed = speed
                     item.eta = eta
@@ -421,7 +500,7 @@ class DownloaderBackend(context: Context) {
                 }
             }
 
-            val files = downloadFiles(item.video.url, directory, format, quality, emitter)
+            val files = downloadFiles(item.video.url, directory, format, quality, emitter, ItemCancel(item.index))
             if (cancelRequested.get()) throw InterruptedException("Cancelled")
             item.phase = if (format == "mp3") "Converting to MP3" else "Merging MP4"
             item.progress = 80.0
@@ -437,9 +516,9 @@ class DownloaderBackend(context: Context) {
             emit("item_update", item.toMap())
             val mime = if (format == "mp3") "audio/mpeg" else "video/mp4"
             val saved = storage.saveFile(folderUri, localOutput, filename, mime, selected.skipExisting) {
-                cancelRequested.get()
+                cancelRequested.get() || removedItems.contains(item.index)
             }
-            if (cancelRequested.get()) {
+            if (cancelRequested.get() || removedItems.contains(item.index)) {
                 if (!saved.skipped) runCatching { storage.deleteFile(saved.uri) }
                 throw InterruptedException("Cancelled")
             }
@@ -450,21 +529,32 @@ class DownloaderBackend(context: Context) {
             item.eta = 0
             item.phase = if (saved.skipped) "Already exists" else "Completed"
         } catch (error: InterruptedException) {
-            item.status = Item.Status.CANCELLED
-            item.phase = "Cancelled"
-        } catch (error: Exception) {
-            if (cancelRequested.get()) {
+            if (!removedItems.contains(item.index)) {
                 item.status = Item.Status.CANCELLED
                 item.phase = "Cancelled"
-            } else {
-                item.status = Item.Status.FAILED
-                item.phase = "Failed"
-                item.message = friendlyError(error)
+            }
+        } catch (error: Exception) {
+            if (!removedItems.contains(item.index)) {
+                if (cancelRequested.get()) {
+                    item.status = Item.Status.CANCELLED
+                    item.phase = "Cancelled"
+                } else if (wifiBlocked()) {
+                    item.status = Item.Status.FAILED
+                    item.phase = "Failed"
+                    item.message = WIFI_ONLY_MESSAGE
+                } else {
+                    item.status = Item.Status.FAILED
+                    item.phase = "Failed"
+                    item.message = friendlyError(error)
+                }
             }
         } finally {
             ffmpegSessionId.set(0)
-            replaceItem(item)
-            emit("item_update", item.toMap())
+            if (!removedItems.contains(item.index)) {
+                replaceItem(item)
+                emit("item_update", item.toMap())
+                scheduleAutoRemove(item)
+            }
             itemDir?.deleteRecursively()
         }
     }
@@ -511,14 +601,14 @@ class DownloaderBackend(context: Context) {
             { completed -> returnCode = completed.returnCode; latch.countDown() },
         )
         ffmpegSessionId.set(session.sessionId)
-        if (cancelRequested.get()) FFmpegKit.cancel(session.sessionId)
+        if (cancelRequested.get() || removedItems.contains(item.index)) FFmpegKit.cancel(session.sessionId)
         if (!latch.await(2, TimeUnit.HOURS)) {
             FFmpegKit.cancel(session.sessionId)
             throw IllegalStateException("Media processing took too long and was stopped.")
         }
         val result = returnCode ?: throw IllegalStateException("FFmpeg did not report a result.")
         if (!ReturnCode.isSuccess(result)) {
-            if (cancelRequested.get()) throw InterruptedException("Cancelled")
+            if (cancelRequested.get() || removedItems.contains(item.index)) throw InterruptedException("Cancelled")
             throw IllegalStateException("FFmpeg could not process this video.")
         }
     }
