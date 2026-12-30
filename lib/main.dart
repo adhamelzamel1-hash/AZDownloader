@@ -138,12 +138,19 @@ class _DownloaderHomeState extends State<DownloaderHome> {
   bool _batchDone = false;
   String _folderUri = '';
   String _folderLabel = 'Not selected';
-  bool _shareAutoDownload = false;
+  String _previewLink = '';
   String? _queuedShareLink;
+  String? _pendingShare;
+  bool _booted = false;
 
   bool get _linkBusy => _previewing || _formatBusy;
   bool get _settingsLocked => _running || _linkBusy;
   bool get _hasFailed => _items.any((item) => item.status == ItemStatus.failed);
+  PlaylistInfo? get _readyPlaylist {
+    final playlist = _playlist;
+    if (playlist == null) return null;
+    return _urlController.text.trim() == _previewLink ? playlist : null;
+  }
 
   List<String> get _qualities => _format == MediaFormat.mp4
       ? const ['Best available', '1080p', '720p', '480p', '360p']
@@ -212,19 +219,28 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       if (!mounted) return;
       _showError(error.message);
     }
-    if (mounted) await _drainSharedLink();
+    if (!mounted) return;
+    _booted = true;
+    await _drainSharedLink();
+    final pending = _pendingShare;
+    _pendingShare = null;
+    if (pending != null && mounted) _startSharedLink(pending);
   }
 
   Future<void> _drainSharedLink() async {
     final shared = await _backend.consumeSharedLink();
     if (!mounted || shared == null || shared.trim().isEmpty) return;
+    if (!_booted) {
+      _pendingShare = shared;
+      return;
+    }
     _startSharedLink(shared);
   }
 
   void _startSharedLink(String raw) {
-    final link = _extractYoutubeLink(raw);
+    final link = _extractLink(raw);
     if (link == null) {
-      _showError('The shared text did not contain a YouTube link.');
+      _showError('The shared text did not contain a YouTube or TikTok link.');
       return;
     }
     if (_previewing) {
@@ -232,16 +248,8 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       return;
     }
     _urlController.text = link;
-    _shareAutoDownload = true;
-    _preview();
-  }
-
-  void _autoDownloadShared() {
-    if (_folderUri.isEmpty) {
-      _showError('Choose a download folder, then tap Download to start.');
-      return;
-    }
-    _download();
+    _previewLink = '';
+    _startUrlDownload();
   }
 
   @override
@@ -255,7 +263,6 @@ class _DownloaderHomeState extends State<DownloaderHome> {
   void _handleEvent(BackendEvent event) {
     if (!mounted) return;
     var sharedAvailable = false;
-    var startSharedDownload = false;
     String? queuedShare;
     setState(() {
       switch (event.type) {
@@ -288,15 +295,10 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           final noun = playlist.kind == SourceKind.video ? 'video' : 'playlist';
           _status = _running ? 'DOWNLOADING' : '$noun ready'.toUpperCase();
           _statusColor = _running ? _accentHover : _green;
-          if (_shareAutoDownload) {
-            _shareAutoDownload = false;
-            startSharedDownload = true;
-          }
           queuedShare = _queuedShareLink;
           _queuedShareLink = null;
         case 'preview_error':
           _previewing = false;
-          _shareAutoDownload = false;
           if (!_running) {
             _playlist = null;
             _items = const [];
@@ -402,7 +404,6 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       }
     });
     if (sharedAvailable) _drainSharedLink();
-    if (startSharedDownload) _autoDownloadShared();
     final pending = queuedShare;
     if (pending != null) _startSharedLink(pending);
   }
@@ -446,11 +447,12 @@ class _DownloaderHomeState extends State<DownloaderHome> {
   Future<void> _preview() async {
     final value = _urlController.text.trim();
     if (value.isEmpty) {
-      _showError('Paste a YouTube video or playlist link first.');
+      _showError('Paste a YouTube or TikTok link first.');
       return;
     }
     setState(() {
       _previewing = true;
+      _previewLink = value;
       if (!_running) {
         _playlist = null;
         _items = const [];
@@ -553,6 +555,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       setState(() {
         if (identical(_playlist, playlist)) {
           _playlist = null;
+          _previewLink = '';
           _urlController.clear();
         }
       });
@@ -564,15 +567,78 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           _statusColor = _accentHover;
         } else {
           _running = false;
-          _status = error.message.startsWith('Wi-Fi only')
-              ? 'WI-FI ONLY'
-              : 'DOWNLOAD FAILED';
+          _status = 'DOWNLOAD FAILED';
           _statusColor = _red;
         }
       });
       _showError(error.message);
     } finally {
       if (mounted) setState(() => _startingDownload = false);
+    }
+  }
+
+  Future<void> _startUrlDownload() async {
+    final value = _urlController.text.trim();
+    if (value.isEmpty) {
+      _showError('Paste a YouTube or TikTok link first.');
+      return;
+    }
+    if (_folderUri.isEmpty) {
+      _showError('Choose a folder for your downloads, then tap Download.');
+      return;
+    }
+    final wasRunning = _running;
+    setState(() {
+      _startingDownload = true;
+      _playlist = null;
+      _previewLink = '';
+      if (wasRunning) {
+        _status = 'ADDING TO QUEUE';
+        _statusColor = _amber;
+      } else {
+        _running = true;
+        _items = const [];
+        _batchTotal = 0;
+        _batchComplete = 0;
+        _batchDone = false;
+        _status = 'STARTING';
+        _statusColor = _accentHover;
+      }
+    });
+    try {
+      await _backend.startDownloadUrl(
+        value,
+        format: _format.name,
+        quality: _quality,
+        skipExisting: _skipExisting,
+      );
+      if (!mounted) return;
+      setState(() {
+        if (_urlController.text.trim() == value) _urlController.clear();
+      });
+    } on BackendException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        if (wasRunning) {
+          _status = 'DOWNLOADING';
+          _statusColor = _accentHover;
+        } else {
+          _running = false;
+          _status = 'DOWNLOAD FAILED';
+          _statusColor = _red;
+        }
+      });
+      _showError(error.message);
+    } finally {
+      if (mounted) setState(() => _startingDownload = false);
+    }
+  }
+
+  void _onDownloadPressed() {
+    if (_readyPlaylist != null) {
+      _download();
+    } else {
+      _startUrlDownload();
     }
   }
 
@@ -684,9 +750,10 @@ class _DownloaderHomeState extends State<DownloaderHome> {
         backgroundColor: _card,
         title: const Text('Playlist Downloader'),
         content: const Text(
-          'Version 1.2\n\n'
-          'Downloads single YouTube videos and playlists as MP4 or MP3.\n'
-          'YouTube may change or block downloaders; update the app if that happens.',
+          'Version 1.3\n\n'
+          'Downloads YouTube videos and playlists, and TikTok videos, as MP4 or MP3.\n'
+          'Failed downloads keep retrying by themselves until they finish or you cancel them.\n'
+          'YouTube and TikTok may change or block downloaders; update the app if that happens.',
         ),
         actions: [
           TextButton(
@@ -779,7 +846,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
               ),
               const SizedBox(height: 3),
               Text(
-                'Save YouTube videos or playlists as MP4 video or MP3 audio.',
+                'Download YouTube videos, playlists, and TikTok as MP4 or MP3.',
                 style: TextStyle(color: _muted, fontSize: 12),
               ),
             ],
@@ -796,6 +863,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
 
   Widget _buildSettings() {
     final playlist = _playlist;
+    final ready = _readyPlaylist;
     final count = playlist?.videos.length ?? 0;
     final noun = count == 1 ? 'video' : 'videos';
     final unavailable = playlist?.unavailableCount ?? 0;
@@ -806,7 +874,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
       }
     }
     final meta = playlist == null
-        ? 'Paste a YouTube link, then click Preview.'
+        ? 'Paste a YouTube or TikTok link and tap Download.'
         : [
             '$count $noun',
             if (totalSeconds > 0) _formatDuration(totalSeconds),
@@ -826,10 +894,11 @@ class _DownloaderHomeState extends State<DownloaderHome> {
             maxLines: 3,
             keyboardType: TextInputType.url,
             textInputAction: TextInputAction.go,
-            onSubmitted: (_) => _linkBusy ? null : _preview(),
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _linkBusy ? null : _onDownloadPressed(),
             style: const TextStyle(color: _text, fontSize: 13),
             decoration: InputDecoration(
-              hintText: 'Paste a YouTube video or playlist link',
+              hintText: 'Paste a YouTube or TikTok link',
               hintStyle: const TextStyle(color: _muted, fontSize: 12),
               suffixIcon: IconButton(
                 onPressed: _linkBusy ? null : _paste,
@@ -1030,16 +1099,21 @@ class _DownloaderHomeState extends State<DownloaderHome> {
           ),
           const SizedBox(height: 8),
           FilledButton.icon(
-            onPressed: _linkBusy || _startingDownload || playlist == null
+            onPressed:
+                _linkBusy ||
+                    _startingDownload ||
+                    (ready == null && _urlController.text.trim().isEmpty)
                 ? null
-                : _download,
+                : _onDownloadPressed,
             icon: Icon(_running ? Icons.playlist_add : Icons.download),
             label: Text(
               _running
                   ? 'Add to queue'
-                  : playlist?.kind == SourceKind.video
+                  : ready?.kind == SourceKind.video
                   ? 'Download video'
-                  : 'Download playlist',
+                  : ready != null
+                  ? 'Download playlist'
+                  : 'Download',
             ),
           ),
           if (_running || _hasFailed) ...[
@@ -1137,7 +1211,7 @@ class _DownloaderHomeState extends State<DownloaderHome> {
                   Icon(Icons.playlist_play, size: 54, color: _border),
                   const SizedBox(height: 12),
                   const Text(
-                    'Preview a video or playlist to see its videos here.',
+                    'Paste a link and tap Download. It keeps trying until the video is saved.',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: _muted, fontSize: 12),
                   ),
@@ -1295,8 +1369,11 @@ class _DownloaderHomeState extends State<DownloaderHome> {
             children: [
               Expanded(
                 child: Text(
-                  item.message.isNotEmpty ? item.message : item.phase,
-                  maxLines: 2,
+                  [
+                    item.phase,
+                    if (item.message.isNotEmpty) item.message,
+                  ].join('  •  '),
+                  maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: color, fontSize: 10),
                 ),
@@ -1383,9 +1460,9 @@ class _DownloaderHomeState extends State<DownloaderHome> {
   }
 }
 
-String? _extractYoutubeLink(String text) {
+String? _extractLink(String text) {
   final match = RegExp(
-    r'https?://(?:[A-Za-z0-9-]+\.)*(?:youtube\.com|youtu\.be)/[^\s]+',
+    r'https?://(?:[A-Za-z0-9-]+\.)*(?:youtube\.com|youtu\.be|tiktok\.com)/[^\s]+',
     caseSensitive: false,
   ).firstMatch(text);
   if (match == null) return null;

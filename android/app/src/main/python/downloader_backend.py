@@ -16,6 +16,15 @@ YOUTUBE_HOSTS = {
     "music.youtube.com",
     "youtu.be",
 }
+TIKTOK_HOSTS = {
+    "tiktok.com",
+    "www.tiktok.com",
+    "m.tiktok.com",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+    "tiktokv.com",
+    "www.tiktokv.com",
+}
 MP4_QUALITIES = ("Best available", "1080p", "720p", "480p", "360p")
 MP3_QUALITIES = ("Best available", "320 kbps", "192 kbps", "128 kbps")
 PLAYER_CLIENTS = ("tv_samsung", "web_embedded")
@@ -100,10 +109,36 @@ def runtime_version() -> str:
     })
 
 
-def normalize_youtube_url(value: str) -> tuple[str, str]:
+def _normalize_tiktok_url(host: str, parsed) -> str:
+    path = parsed.path.rstrip("/")
+    if host in {"vm.tiktok.com", "vt.tiktok.com"}:
+        code = path.lstrip("/").split("/", 1)[0]
+        if re.fullmatch(r"[A-Za-z0-9_]{4,64}", code):
+            return f"https://{host}/{code}/"
+        raise ValueError("That TikTok link is not valid.")
+    short = re.fullmatch(r"/t/([A-Za-z0-9_]{4,64})", path)
+    if short:
+        return f"https://www.tiktok.com/t/{short.group(1)}/"
+    user_video = re.fullmatch(r"/@([A-Za-z0-9_.]+)/video/(\d{5,32})", path)
+    if user_video:
+        return f"https://www.tiktok.com/@{user_video.group(1)}/video/{user_video.group(2)}"
+    plain_video = re.fullmatch(r"/(?:share/)?video/(\d{5,32})", path)
+    if plain_video:
+        return f"https://www.tiktok.com/share/video/{plain_video.group(1)}"
+    raise ValueError("That TikTok link is not valid.")
+
+
+def _is_tiktok_url(url: str) -> bool:
+    try:
+        return (urlparse(url).hostname or "").lower() in TIKTOK_HOSTS
+    except ValueError:
+        return False
+
+
+def normalize_link(value: str) -> tuple[str, str]:
     text = str(value or "").strip()
     if not text:
-        raise ValueError("Paste a YouTube video or playlist link first.")
+        raise ValueError("Paste a YouTube or TikTok link first.")
     if "://" not in text:
         if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
             return "video", f"https://www.youtube.com/watch?v={quote(text, safe='')}"
@@ -113,10 +148,14 @@ def normalize_youtube_url(value: str) -> tuple[str, str]:
 
     parsed = urlparse(text)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme not in {"http", "https"} or host not in YOUTUBE_HOSTS:
-        raise ValueError("Only YouTube video and playlist links are supported.")
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("Only YouTube and TikTok links are supported.")
     if parsed.username or parsed.password:
-        raise ValueError("That YouTube link is not valid.")
+        raise ValueError("That link is not valid.")
+    if host in TIKTOK_HOSTS:
+        return "video", _normalize_tiktok_url(host, parsed)
+    if host not in YOUTUBE_HOSTS:
+        raise ValueError("Only YouTube and TikTok links are supported.")
 
     playlist_ids = parse_qs(parsed.query).get("list", [])
     playlist_id = playlist_ids[0].strip() if playlist_ids else ""
@@ -141,6 +180,11 @@ def normalize_youtube_url(value: str) -> tuple[str, str]:
     return "video", f"https://www.youtube.com/watch?v={quote(video_id, safe='')}"
 
 
+def normalize(value: str) -> str:
+    kind, url = normalize_link(value)
+    return json.dumps({"kind": kind, "url": url}, ensure_ascii=False)
+
+
 def _base_options(qjs: str | None) -> dict:
     options = {
         "quiet": True,
@@ -157,25 +201,38 @@ def _base_options(qjs: str | None) -> dict:
     return options
 
 
-def _video(entry: dict, fallback_index: int) -> dict | None:
+def _video(entry: dict, fallback_index: int, fallback_url: str = "") -> dict | None:
     video_id = str(entry.get("id") or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-        return None
+    if fallback_url and _is_tiktok_url(fallback_url):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+            return None
+        url = str(entry.get("webpage_url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            url = fallback_url
+        default_title = f"TikTok video {fallback_index}"
+    else:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            return None
+        url = f"https://www.youtube.com/watch?v={quote(video_id, safe='')}"
+        default_title = f"Video {fallback_index}"
     duration = entry.get("duration") or 0
     try:
         duration = max(0, int(duration))
     except (TypeError, ValueError):
         duration = 0
+    title = " ".join(str(entry.get("title") or entry.get("name") or default_title).split())
     return {
         "video_id": video_id,
-        "title": str(entry.get("title") or entry.get("name") or f"Video {fallback_index}"),
-        "url": f"https://www.youtube.com/watch?v={quote(video_id, safe='')}",
+        "title": title[:200] or default_title,
+        "url": url,
         "duration": duration,
     }
 
 
 def preview(value: str, qjs: str | None = None) -> str:
-    kind, url = normalize_youtube_url(value)
+    kind, url = normalize_link(value)
+    tiktok = _is_tiktok_url(url)
+    label = "TikTok" if tiktok else "YouTube"
     options = _base_options(qjs)
     options.update({
         "skip_download": True,
@@ -197,12 +254,12 @@ def preview(value: str, qjs: str | None = None) -> str:
             if attempt < CHALLENGE_ATTEMPTS:
                 time.sleep(attempt * 1.0)
     if not isinstance(info, dict):
-        raise ValueError("YouTube did not return a video or playlist.")
+        raise ValueError(f"{label} did not return a video or playlist.")
 
     if kind == "video":
-        video = _video(info, 1)
+        video = _video(info, 1, url)
         if video is None:
-            raise ValueError("YouTube did not return a downloadable video.")
+            raise ValueError(f"{label} did not return a downloadable video.")
         result = {
             "playlist_id": video["video_id"],
             "title": video["title"],
@@ -254,6 +311,23 @@ def _format_selector(media_format: str, quality: str) -> str:
 
 def _audio_selector() -> str:
     return "bestaudio[ext=m4a]/bestaudio"
+
+
+def _tiktok_video_selector(quality: str) -> str:
+    # TikTok also serves H.265 (bytevc1); H.264 plays in more apps.
+    if quality == "Best available":
+        candidates = ["best[ext=mp4][vcodec^=h264]", "best[ext=mp4]", "best"]
+    else:
+        height = int(quality[:-1])
+        candidates = [
+            f"best[height<={height}][ext=mp4][vcodec^=h264]",
+            f"best[height<={height}][ext=mp4]",
+            f"best[height<={height}]",
+            "best[ext=mp4][vcodec^=h264]",
+            "best[ext=mp4]",
+            "best",
+        ]
+    return "/".join(candidates)
 
 
 def _is_muxed(info) -> bool:
@@ -331,6 +405,9 @@ def download(
     })
     if media_format == "mp3":
         plans = [[_format_selector("mp3", quality)]]
+    elif _is_tiktok_url(video_url):
+        # TikTok posts are already single muxed files; skip the audio pass.
+        plans = [[_tiktok_video_selector(quality)]]
     else:
         # Audio first: each pass lands on whichever formats YouTube offered.
         # If only muxed (web_embedded) streams survive the challenge retries,

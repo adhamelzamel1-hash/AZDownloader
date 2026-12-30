@@ -116,6 +116,13 @@ class MainActivity : FlutterActivity() {
                             backend.startDownload(arguments)
                             result.success(null)
                         }
+                        "startDownloadUrl" -> {
+                            requestNotificationPermissionIfNeeded()
+                            @Suppress("UNCHECKED_CAST")
+                            val arguments = call.arguments as? Map<String, Any?> ?: emptyMap()
+                            backend.startDownloadFromUrl(arguments)
+                            result.success(null)
+                        }
                         "cancel" -> {
                             backend.cancel()
                             result.success(null)

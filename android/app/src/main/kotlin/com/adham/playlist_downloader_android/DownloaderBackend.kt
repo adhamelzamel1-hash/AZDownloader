@@ -24,8 +24,23 @@ import java.util.concurrent.atomic.AtomicLong
 
 private const val KEY_WIFI_ONLY = "wifi_only"
 private const val AUTO_REMOVE_DELAY_MS = 2000L
-private const val WIFI_ONLY_MESSAGE =
-    "Wi-Fi only is on. Connect to Wi-Fi to download, or turn off Wi-Fi only to use mobile data."
+private const val WIFI_WAIT_PHASE = "Waiting for Wi-Fi"
+private const val WIFI_WAIT_MESSAGE = "Wi-Fi only is on. It continues by itself when Wi-Fi is back."
+private const val WIFI_WAIT_POLL_MS = 2000L
+private const val RETRY_SLICE_MS = 200L
+private const val IDLE_POLL_MS = 500L
+
+
+private fun retryDelayMs(attempts: Int): Long = when (attempts) {
+    0, 1 -> 2_000L
+    2 -> 4_000L
+    3 -> 8_000L
+    4 -> 15_000L
+    else -> 30_000L
+}
+
+private fun retryPhase(delayMs: Long, failedAttempts: Int): String =
+    "Retrying in ${delayMs / 1000}s (try ${failedAttempts + 1})"
 
 interface ProgressEmitter {
     fun emit(stage: String, progress: Double, speed: Double, eta: Int, phase: String)
@@ -126,7 +141,6 @@ class DownloaderBackend(context: Context) {
     }
 
     fun startDownload(arguments: Map<String, Any?>) {
-        if (wifiBlocked()) throw IllegalStateException(WIFI_ONLY_MESSAGE)
         val rawPlaylist = arguments["playlist"] as? Map<*, *>
             ?: throw IllegalArgumentException("Preview a video or playlist before downloading.")
         val selected = playlistFromMap(rawPlaylist)
@@ -216,6 +230,87 @@ class DownloaderBackend(context: Context) {
         executor.execute { runBatch(batch) }
     }
 
+    fun startDownloadFromUrl(arguments: Map<String, Any?>) {
+        val requestedFormat = arguments["format"]?.toString() ?: "mp4"
+        val requestedQuality = arguments["quality"]?.toString() ?: "Best available"
+        val requestedSkipExisting = arguments["skip_existing"] as? Boolean ?: true
+        if (requestedFormat !in setOf("mp4", "mp3")) {
+            throw IllegalArgumentException("Choose MP4 video or MP3 audio.")
+        }
+        val rawUrl = arguments["url"]?.toString().orEmpty()
+        if (!::pythonModule.isInitialized) initialize()
+        val normalized = try {
+            JSONObject(pythonModule.callAttr("normalize", rawUrl).toString())
+        } catch (error: Exception) {
+            throw IllegalArgumentException(friendlyError(error).removePrefix("ValueError: "))
+        }
+        val url = normalized.optString("url")
+        if (url.isBlank()) throw IllegalArgumentException("Paste a YouTube or TikTok link.")
+
+        val folderUri: Uri
+        val source: Playlist
+        val placeholder: Item
+        val displayItems: List<Map<String, Any?>>
+        val addedToRunningQueue: Boolean
+        synchronized(stateLock) {
+            addedToRunningQueue = running.get()
+            if (addedToRunningQueue) {
+                folderUri = activeFolderUri
+                    ?: throw IllegalStateException("Choose a folder for your downloads.")
+                if (!storage.hasPermission(folderUri)) {
+                    throw IllegalStateException("Folder access expired. Choose the folder again.")
+                }
+            } else {
+                val folder = storage.savedFolder()
+                val folderUriString = folder["uri"]
+                    ?: throw IllegalStateException("Choose a folder for your downloads.")
+                folderUri = Uri.parse(folderUriString)
+                if (!storage.hasPermission(folderUri)) {
+                    throw IllegalStateException("Folder access expired. Choose the folder again.")
+                }
+                removedItems.clear()
+                cancelRequested.set(false)
+                playlist = null
+                items = emptyList()
+                nextItemIndex = 1
+                activeFormat = requestedFormat
+                activeQuality = requestedQuality
+                activeFolderUri = folderUri
+                activeSkipExisting = requestedSkipExisting
+                activeBatches.set(1)
+                running.set(true)
+            }
+            val format = if (addedToRunningQueue) activeFormat else requestedFormat
+            val quality = if (addedToRunningQueue) activeQuality else requestedQuality
+            val skipExisting = if (addedToRunningQueue) activeSkipExisting else requestedSkipExisting
+            source = Playlist("", "YouTube", "", emptyList(), "video", 0).apply {
+                this.skipExisting = skipExisting
+                lastFormat = format
+                lastQuality = quality
+            }
+            placeholder = Item(
+                nextItemIndex,
+                Video("", "Reading link…", url, 0),
+                status = Item.Status.ACTIVE,
+                phase = "Reading link…",
+            )
+            nextItemIndex += 1
+            items = items + placeholder
+            displayItems = items.map { it.toMap() }
+        }
+
+        if (addedToRunningQueue) {
+            emit(
+                "items_added",
+                mapOf("items" to displayItems, "total" to displayItems.size),
+            )
+        } else {
+            DownloadService.start(appContext)
+            emit("queue_started", mapOf("items" to displayItems))
+        }
+        executor.execute { runUrlBatch(placeholder, url, source, folderUri) }
+    }
+
     fun cancel() {
         if (!running.get()) return
         cancelRequested.set(true)
@@ -246,7 +341,6 @@ class DownloaderBackend(context: Context) {
         val batch: List<QueuedItem>
         synchronized(stateLock) {
             if (running.get()) throw IllegalStateException("A download is already running.")
-            if (wifiBlocked()) throw IllegalStateException(WIFI_ONLY_MESSAGE)
             val failed = items.filter { it.status == Item.Status.FAILED }
             if (failed.isEmpty()) throw IllegalStateException("There are no failed videos to retry.")
             val current = playlist ?: throw IllegalStateException("Preview a video or playlist first.")
@@ -396,20 +490,167 @@ class DownloaderBackend(context: Context) {
             mkdirs()
         }
         try {
-            for (entry in batch) {
-                if (removedItems.contains(entry.item.index)) continue
-                if (cancelRequested.get()) {
-                    markCancelled(entry.item)
-                    continue
-                }
-                downloadOne(entry, workRoot)
-            }
+            processEntries(batch, workRoot)
         } catch (error: Exception) {
             cancelRequested.set(true)
             emit("engine_error", mapOf("message" to friendlyError(error)))
         } finally {
             workRoot.deleteRecursively()
             finishBatch()
+        }
+    }
+
+    private fun runUrlBatch(placeholder: Item, url: String, source: Playlist, folderUri: Uri) {
+        val workRoot = File(
+            appContext.cacheDir,
+            "download_work/batch_${System.currentTimeMillis()}_${Thread.currentThread().id}",
+        ).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        try {
+            val resolved = resolveUrl(placeholder, url, source) ?: return
+            val entries: List<QueuedItem>
+            synchronized(stateLock) {
+                if (cancelRequested.get() || removedItems.contains(placeholder.index)) return
+                val startIndex = placeholder.index
+                val fresh = resolved.videos.mapIndexed { offset, video ->
+                    Item(startIndex + offset, video)
+                }
+                items = items.flatMap { item ->
+                    if (item.index == startIndex) fresh else listOf(item)
+                }
+                nextItemIndex = maxOf(nextItemIndex, startIndex + fresh.size)
+                playlist = resolved
+                entries = fresh.mapIndexed { offset, item ->
+                    QueuedItem(item, resolved, offset + 1, source.lastFormat, source.lastQuality, folderUri)
+                }
+            }
+            val snapshot = synchronized(stateLock) { items.map { it.toMap() } }
+            emit("items_added", mapOf("items" to snapshot, "total" to snapshot.size))
+            processEntries(entries, workRoot)
+        } catch (error: Exception) {
+            if (!cancelRequested.get() && !removedItems.contains(placeholder.index)) {
+                cancelRequested.set(true)
+                emit("engine_error", mapOf("message" to friendlyError(error)))
+            }
+        } finally {
+            workRoot.deleteRecursively()
+            finishBatch()
+        }
+    }
+
+    private fun resolveUrl(placeholder: Item, url: String, source: Playlist): Playlist? {
+        var attempts = 0
+        while (true) {
+            if (cancelRequested.get()) {
+                markCancelled(placeholder)
+                return null
+            }
+            if (removedItems.contains(placeholder.index)) return null
+            if (wifiBlocked()) {
+                markWaitingForWifi(placeholder)
+                sleepInterruptible(WIFI_WAIT_POLL_MS)
+                continue
+            }
+            try {
+                val json = pythonModule.callAttr("preview", url, qjsPath).toString()
+                val parsed = playlistFromJson(JSONObject(json))
+                parsed.skipExisting = source.skipExisting
+                parsed.lastFormat = source.lastFormat
+                parsed.lastQuality = source.lastQuality
+                return parsed
+            } catch (error: Exception) {
+                if (removedItems.contains(placeholder.index)) return null
+                if (cancelRequested.get()) {
+                    markCancelled(placeholder)
+                    return null
+                }
+                if (wifiBlocked()) {
+                    markWaitingForWifi(placeholder)
+                    sleepInterruptible(WIFI_WAIT_POLL_MS)
+                    continue
+                }
+                attempts += 1
+                val delay = retryDelayMs(attempts)
+                placeholder.status = Item.Status.ACTIVE
+                placeholder.progress = 0.0
+                placeholder.speed = 0.0
+                placeholder.eta = 0
+                placeholder.phase = retryPhase(delay, attempts)
+                placeholder.message = friendlyError(error)
+                replaceItem(placeholder)
+                emit("item_update", placeholder.toMap())
+                sleepInterruptible(delay) {
+                    cancelRequested.get() || removedItems.contains(placeholder.index)
+                }
+            }
+        }
+    }
+
+    private class Worker(val entry: QueuedItem) {
+        var attempts = 0
+        var nextAttemptAt = 0L
+        var done = false
+        var waitingForWifi = false
+    }
+
+    private fun processEntries(entries: List<QueuedItem>, workRoot: File) {
+        val workers = entries.map { Worker(it) }.toMutableList()
+        while (true) {
+            if (cancelRequested.get()) {
+                for (worker in workers) {
+                    if (!worker.done && !removedItems.contains(worker.entry.item.index)) {
+                        worker.done = true
+                        markCancelled(worker.entry.item)
+                    }
+                }
+                return
+            }
+            workers.removeAll { it.done || removedItems.contains(it.entry.item.index) }
+            if (workers.isEmpty()) return
+            val now = System.currentTimeMillis()
+            val ready = workers.firstOrNull { it.nextAttemptAt <= now }
+            if (ready == null) {
+                val earliest = workers.minOf { it.nextAttemptAt }
+                sleepInterruptible((earliest - now).coerceIn(1L, IDLE_POLL_MS))
+                continue
+            }
+            attemptItem(ready, workRoot)
+        }
+    }
+
+    private fun sleepInterruptible(
+        millis: Long,
+        stop: () -> Boolean = { cancelRequested.get() },
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + millis
+        while (true) {
+            if (stop()) return true
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) return false
+            try {
+                Thread.sleep(minOf(left, RETRY_SLICE_MS))
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return true
+            }
+        }
+    }
+
+    private fun markWaitingForWifi(item: Item) {
+        val changed = item.status != Item.Status.ACTIVE ||
+            item.phase != WIFI_WAIT_PHASE ||
+            item.message != WIFI_WAIT_MESSAGE
+        item.status = Item.Status.ACTIVE
+        item.progress = 0.0
+        item.speed = 0.0
+        item.eta = 0
+        item.phase = WIFI_WAIT_PHASE
+        item.message = WIFI_WAIT_MESSAGE
+        if (changed) {
+            replaceItem(item)
+            emit("item_update", item.toMap())
         }
     }
 
@@ -454,31 +695,49 @@ class DownloaderBackend(context: Context) {
         }
     }
 
-    private fun downloadOne(entry: QueuedItem, workRoot: File) {
+    private fun attemptItem(worker: Worker, workRoot: File) {
+        val entry = worker.entry
         val item = entry.item
         val selected = entry.source
         val format = entry.format
         val quality = entry.quality
         val folderUri = entry.folderUri
         val filename = outputFilename(selected, item, entry.fileIndex, format)
+        if (worker.done || removedItems.contains(item.index)) {
+            worker.done = true
+            return
+        }
+        if (wifiBlocked()) {
+            worker.waitingForWifi = true
+            worker.nextAttemptAt = System.currentTimeMillis() + WIFI_WAIT_POLL_MS
+            markWaitingForWifi(item)
+            return
+        }
+        if (worker.waitingForWifi) {
+            worker.waitingForWifi = false
+            worker.attempts = 0
+        }
         var itemDir: File? = null
         try {
-            if (removedItems.contains(item.index)) return
-            if (cancelRequested.get()) throw InterruptedException("Cancelled")
             val existing = storage.fileExists(folderUri, filename)
             if (existing != null && existing.size > 0 && selected.skipExisting) {
                 item.status = Item.Status.SKIPPED
                 item.progress = 100.0
+                item.speed = 0.0
+                item.eta = 0
                 item.phase = "Already exists"
+                item.message = ""
                 item.outputUri = existing.uri.toString()
+                finishItem(worker, item)
                 return
             }
-            if (wifiBlocked()) throw IllegalStateException(WIFI_ONLY_MESSAGE)
 
             val directory = File(workRoot, "item_${item.index}_${System.currentTimeMillis()}").apply { mkdirs() }
             itemDir = directory
             item.status = Item.Status.ACTIVE
             item.progress = 0.0
+            item.speed = 0.0
+            item.eta = 0
             item.phase = "Preparing"
             item.message = ""
             emit("item_update", item.toMap())
@@ -528,34 +787,53 @@ class DownloaderBackend(context: Context) {
             item.speed = 0.0
             item.eta = 0
             item.phase = if (saved.skipped) "Already exists" else "Completed"
+            finishItem(worker, item)
         } catch (error: InterruptedException) {
+            worker.done = true
             if (!removedItems.contains(item.index)) {
                 item.status = Item.Status.CANCELLED
                 item.phase = "Cancelled"
+                replaceItem(item)
+                emit("item_update", item.toMap())
             }
         } catch (error: Exception) {
-            if (!removedItems.contains(item.index)) {
-                if (cancelRequested.get()) {
+            if (removedItems.contains(item.index) || cancelRequested.get()) {
+                worker.done = true
+                if (!removedItems.contains(item.index)) {
                     item.status = Item.Status.CANCELLED
                     item.phase = "Cancelled"
-                } else if (wifiBlocked()) {
-                    item.status = Item.Status.FAILED
-                    item.phase = "Failed"
-                    item.message = WIFI_ONLY_MESSAGE
-                } else {
-                    item.status = Item.Status.FAILED
-                    item.phase = "Failed"
-                    item.message = friendlyError(error)
+                    replaceItem(item)
+                    emit("item_update", item.toMap())
                 }
+            } else if (wifiBlocked()) {
+                worker.waitingForWifi = true
+                worker.nextAttemptAt = System.currentTimeMillis() + WIFI_WAIT_POLL_MS
+                markWaitingForWifi(item)
+            } else {
+                worker.attempts += 1
+                val delay = retryDelayMs(worker.attempts)
+                item.status = Item.Status.ACTIVE
+                item.progress = 0.0
+                item.speed = 0.0
+                item.eta = 0
+                item.phase = retryPhase(delay, worker.attempts)
+                item.message = friendlyError(error)
+                worker.nextAttemptAt = System.currentTimeMillis() + delay
+                replaceItem(item)
+                emit("item_update", item.toMap())
             }
         } finally {
             ffmpegSessionId.set(0)
-            if (!removedItems.contains(item.index)) {
-                replaceItem(item)
-                emit("item_update", item.toMap())
-                scheduleAutoRemove(item)
-            }
             itemDir?.deleteRecursively()
+        }
+    }
+
+    private fun finishItem(worker: Worker, item: Item) {
+        worker.done = true
+        if (!removedItems.contains(item.index)) {
+            replaceItem(item)
+            emit("item_update", item.toMap())
+            scheduleAutoRemove(item)
         }
     }
 

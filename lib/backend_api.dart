@@ -117,6 +117,20 @@ class DownloaderBackend {
     });
   }
 
+  Future<void> startDownloadUrl(
+    String url, {
+    required String format,
+    required String quality,
+    required bool skipExisting,
+  }) async {
+    await _invoke('startDownloadUrl', {
+      'url': url,
+      'format': format,
+      'quality': quality,
+      'skip_existing': skipExisting,
+    });
+  }
+
   Future<void> cancel() => _invoke('cancel');
 
   Future<void> removeItem(int index) => _invoke('removeItem', {'index': index});

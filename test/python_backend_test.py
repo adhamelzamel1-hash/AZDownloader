@@ -32,23 +32,127 @@ class BackendUnitTests(unittest.TestCase):
         ]
         for value in cases:
             with self.subTest(value=value):
-                kind, url = BACKEND.normalize_youtube_url(value)
+                kind, url = BACKEND.normalize_link(value)
                 self.assertEqual(kind, "video")
                 self.assertEqual(url, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
 
     def test_normalizes_playlists_and_rejects_other_hosts(self):
         self.assertEqual(
-            BACKEND.normalize_youtube_url("PL6B3937A5D230E335")[0],
+            BACKEND.normalize_link("PL6B3937A5D230E335")[0],
             "playlist",
         )
         self.assertEqual(
-            BACKEND.normalize_youtube_url(
+            BACKEND.normalize_link(
                 "https://www.youtube.com/playlist?list=PL6B3937A5D230E335"
             )[0],
             "playlist",
         )
         with self.assertRaises(ValueError):
-            BACKEND.normalize_youtube_url("https://example.com/watch?v=jNQXAC9IVRw")
+            BACKEND.normalize_link("https://example.com/watch?v=jNQXAC9IVRw")
+
+    def test_normalizes_tiktok_video_and_short_links(self):
+        cases = [
+            (
+                "https://www.tiktok.com/@hankgreen1/video/7047596209028074758?is_from_webapp=1&sender_device=pc",
+                "https://www.tiktok.com/@hankgreen1/video/7047596209028074758",
+            ),
+            (
+                "https://www.tiktok.com/@_le_cannibale_/video/7139980461132074283/",
+                "https://www.tiktok.com/@_le_cannibale_/video/7139980461132074283",
+            ),
+            (
+                "https://m.tiktok.com/@user.name/video/1234567890123456789",
+                "https://www.tiktok.com/@user.name/video/1234567890123456789",
+            ),
+            (
+                "https://www.tiktok.com/share/video/7047596209028074758",
+                "https://www.tiktok.com/share/video/7047596209028074758",
+            ),
+            (
+                "https://vm.tiktok.com/ZTR45GpSF/",
+                "https://vm.tiktok.com/ZTR45GpSF/",
+            ),
+            (
+                "https://vt.tiktok.com/ZSe4FqkKd?share_app_id=123",
+                "https://vt.tiktok.com/ZSe4FqkKd/",
+            ),
+            (
+                "https://www.tiktok.com/t/ZTRC5xgJp",
+                "https://www.tiktok.com/t/ZTRC5xgJp/",
+            ),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                kind, url = BACKEND.normalize_link(value)
+                self.assertEqual(kind, "video")
+                self.assertEqual(url, expected)
+        for value in [
+            "https://www.tiktok.com/@hankgreen1",
+            "https://www.tiktok.com/@hankgreen1/photo/7047596209028074758",
+            "https://vm.tiktok.com/",
+        ]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    BACKEND.normalize_link(value)
+
+    def test_tiktok_video_keeps_its_own_url_and_title(self):
+        video = BACKEND._video(
+            {
+                "id": "7047596209028074758",
+                "title": "A  caption\nwith   spaces",
+                "webpage_url": "https://www.tiktok.com/@hankgreen1/video/7047596209028074758",
+                "duration": 21,
+            },
+            1,
+            "https://vm.tiktok.com/ZTR45GpSF/",
+        )
+        self.assertEqual(
+            video,
+            {
+                "video_id": "7047596209028074758",
+                "title": "A caption with spaces",
+                "url": "https://www.tiktok.com/@hankgreen1/video/7047596209028074758",
+                "duration": 21,
+            },
+        )
+        fallback = BACKEND._video(
+            {"id": "7047596209028074758"},
+            1,
+            "https://vm.tiktok.com/ZTR45GpSF/",
+        )
+        self.assertEqual(fallback["url"], "https://vm.tiktok.com/ZTR45GpSF/")
+        self.assertEqual(fallback["title"], "TikTok video 1")
+
+    def test_tiktok_selectors_match_its_single_file_formats(self):
+        self.assertEqual(
+            BACKEND._tiktok_video_selector("Best available"),
+            "best[ext=mp4][vcodec^=h264]/best[ext=mp4]/best",
+        )
+        selector = BACKEND._tiktok_video_selector("720p")
+        self.assertIn("height<=720", selector)
+        self.assertTrue(selector.endswith("best[ext=mp4]/best"))
+
+    def test_normalize_returns_json_payload(self):
+        payload = json.loads(BACKEND.normalize("https://youtu.be/jNQXAC9IVRw?si=abc"))
+        self.assertEqual(
+            payload,
+            {"kind": "video", "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw"},
+        )
+        self.assertEqual(
+            json.loads(BACKEND.normalize("PL6B3937A5D230E335"))["kind"],
+            "playlist",
+        )
+        self.assertEqual(
+            json.loads(
+                BACKEND.normalize("https://www.tiktok.com/@hankgreen1/video/7047596209028074758")
+            ),
+            {
+                "kind": "video",
+                "url": "https://www.tiktok.com/@hankgreen1/video/7047596209028074758",
+            },
+        )
+        with self.assertRaises(ValueError):
+            BACKEND.normalize("not a link")
 
     def test_quality_selector_does_not_fall_back_to_unrestricted_best(self):
         selector = BACKEND._format_selector("mp4", "360p")
@@ -134,7 +238,7 @@ class BackendUnitTests(unittest.TestCase):
         )
         self.assertEqual(len(json.loads(result)["files"]), 1)
 
-    def _run_mp4(self, results):
+    def _run_mp4(self, results, url="https://www.youtube.com/watch?v=jNQXAC9IVRw"):
         class Cancel:
             def get(self):
                 return False
@@ -170,7 +274,7 @@ class BackendUnitTests(unittest.TestCase):
             BACKEND.yt_dlp, "YoutubeDL", FakeYoutubeDL
         ):
             result = BACKEND.download(
-                "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                url,
                 directory,
                 "mp4",
                 "Best available",
@@ -179,6 +283,17 @@ class BackendUnitTests(unittest.TestCase):
                 Emitter(),
             )
         return FakeYoutubeDL.calls, json.loads(result)["files"]
+
+    def test_tiktok_mp4_downloads_in_one_pass(self):
+        calls, files = self._run_mp4(
+            [("download", "mp4", {"acodec": "aac", "vcodec": "h264"})],
+            url="https://www.tiktok.com/@hankgreen1/video/7047596209028074758",
+        )
+        self.assertEqual(
+            calls,
+            ["best[ext=mp4][vcodec^=h264]/best[ext=mp4]/best"],
+        )
+        self.assertEqual(len(files), 1)
 
     def test_muxed_audio_pass_skips_the_video_pass(self):
         calls, files = self._run_mp4([

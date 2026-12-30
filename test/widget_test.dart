@@ -14,16 +14,20 @@ void main() {
   Map<String, Object?> backendSnapshot = {};
   final methodCalls = <MethodCall>[];
   final sharedLinks = <String>[];
+  Completer<void>? initializeGate;
 
   setUp(() {
     backendSnapshot = {};
     methodCalls.clear();
     sharedLinks.clear();
+    initializeGate = null;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(methodChannel, (call) async {
           methodCalls.add(call);
           switch (call.method) {
             case 'initialize':
+              final gate = initializeGate;
+              if (gate != null) await gate.future;
               return {'ready': true};
             case 'consumeSharedLink':
               return sharedLinks.isEmpty ? null : sharedLinks.removeAt(0);
@@ -267,7 +271,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('shared YouTube link previews and starts downloading', (
+  testWidgets('shared YouTube link starts downloading straight away', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1080, 2400);
@@ -275,58 +279,19 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    Map<String, Object?> playlist([
-      String id = 'jNQXAC9IVRw',
-      String title = 'Me at the zoo',
-    ]) => {
-      'playlist_id': id,
-      'title': title,
-      'uploader': 'jawed',
-      'kind': 'video',
-      'videos': [
-        {
-          'video_id': id,
-          'title': title,
-          'url': 'https://www.youtube.com/watch?v=$id',
-          'duration': 19,
-        },
-      ],
-    };
-
-    Future<void> emitPreviewAndSettle([Map<String, Object?>? data]) async {
-      await tester.runAsync(() async {
-        nativeEvents!.add({
-          'type': 'preview_done',
-          'data': {'playlist': data ?? playlist()},
-        });
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      });
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-
     sharedLinks.add('Me at the zoo https://youtu.be/jNQXAC9IVRw?si=abc123');
     await tester.pumpWidget(const PlaylistDownloaderApp());
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
 
-    expect(
-      methodCalls.where((call) => call.method == 'preview').single.arguments,
-      {'value': 'https://youtu.be/jNQXAC9IVRw?si=abc123'},
-    );
-
-    await emitPreviewAndSettle();
-
+    expect(methodCalls.where((call) => call.method == 'preview'), isEmpty);
     var startCall = methodCalls.singleWhere(
-      (call) => call.method == 'startDownload',
+      (call) => call.method == 'startDownloadUrl',
     );
     var arguments = Map<String, Object?>.from(
       startCall.arguments as Map<Object?, Object?>,
     );
-    expect(
-      (arguments['playlist'] as Map<Object?, Object?>)['playlist_id'],
-      'jNQXAC9IVRw',
-    );
+    expect(arguments['url'], 'https://youtu.be/jNQXAC9IVRw?si=abc123');
     expect(arguments['format'], 'mp4');
     expect(arguments['quality'], 'Best available');
     expect(arguments['skip_existing'], true);
@@ -348,19 +313,268 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(
-      methodCalls.where((call) => call.method == 'preview').last.arguments,
-      {'value': 'https://www.youtube.com/watch?v=l5OZu-IrXpw'},
+    startCall = methodCalls.lastWhere(
+      (call) => call.method == 'startDownloadUrl',
     );
-    await emitPreviewAndSettle(playlist('l5OZu-IrXpw', 'Another video'));
-    startCall = methodCalls.lastWhere((call) => call.method == 'startDownload');
     arguments = Map<String, Object?>.from(
       startCall.arguments as Map<Object?, Object?>,
     );
-    expect(
-      (arguments['playlist'] as Map<Object?, Object?>)['playlist_id'],
-      'l5OZu-IrXpw',
+    expect(arguments['url'], 'https://www.youtube.com/watch?v=l5OZu-IrXpw');
+    expect(arguments['format'], 'mp4');
+    expect(arguments['quality'], 'Best available');
+    expect(arguments['skip_existing'], true);
+    expect(methodCalls.where((call) => call.method == 'preview'), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('shared TikTok link starts downloading straight away', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    sharedLinks.add(
+      "Check out @hankgreen1's video! #TikTok > "
+      'https://www.tiktok.com/@hankgreen1/video/7047596209028074758',
     );
+    await tester.pumpWidget(const PlaylistDownloaderApp());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(methodCalls.where((call) => call.method == 'preview'), isEmpty);
+    var startCall = methodCalls.singleWhere(
+      (call) => call.method == 'startDownloadUrl',
+    );
+    var arguments = Map<String, Object?>.from(
+      startCall.arguments as Map<Object?, Object?>,
+    );
+    expect(
+      arguments['url'],
+      'https://www.tiktok.com/@hankgreen1/video/7047596209028074758',
+    );
+    expect(arguments['format'], 'mp4');
+    expect(arguments['quality'], 'Best available');
+    expect(arguments['skip_existing'], true);
+
+    sharedLinks.add('https://vm.tiktok.com/ZTR45GpSF/');
+    await tester.runAsync(() async {
+      await TestDefaultBinaryMessengerBinding
+          .instance
+          .defaultBinaryMessenger
+          .handlePlatformMessage(
+            methodChannel.name,
+            const StandardMethodCodec().encodeMethodCall(
+              const MethodCall('sharedLink'),
+            ),
+            (_) {},
+          );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    startCall = methodCalls.lastWhere(
+      (call) => call.method == 'startDownloadUrl',
+    );
+    arguments = Map<String, Object?>.from(
+      startCall.arguments as Map<Object?, Object?>,
+    );
+    expect(arguments['url'], 'https://vm.tiktok.com/ZTR45GpSF/');
+    expect(methodCalls.where((call) => call.method == 'preview'), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('defers a cold-start shared link until the folder is loaded', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    initializeGate = Completer<void>();
+    sharedLinks.add('Me at the zoo https://youtu.be/jNQXAC9IVRw?si=abc123');
+    await tester.pumpWidget(const PlaylistDownloaderApp());
+    await tester.pump();
+
+    await tester.runAsync(() async {
+      await TestDefaultBinaryMessengerBinding
+          .instance
+          .defaultBinaryMessenger
+          .handlePlatformMessage(
+            methodChannel.name,
+            const StandardMethodCodec().encodeMethodCall(
+              const MethodCall('sharedLink'),
+            ),
+            (_) {},
+          );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    expect(
+      find.textContaining('Choose a folder for your downloads'),
+      findsNothing,
+    );
+    expect(
+      methodCalls.where((call) => call.method == 'startDownloadUrl'),
+      isEmpty,
+    );
+
+    initializeGate!.complete();
+    initializeGate = null;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final startCall = methodCalls.singleWhere(
+      (call) => call.method == 'startDownloadUrl',
+    );
+    final arguments = Map<String, Object?>.from(
+      startCall.arguments as Map<Object?, Object?>,
+    );
+    expect(arguments['url'], 'https://youtu.be/jNQXAC9IVRw?si=abc123');
+    expect(arguments['format'], 'mp4');
+    expect(arguments['quality'], 'Best available');
+    expect(arguments['skip_existing'], true);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('downloads a pasted link without preview and shows retries', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    Map<String, Object?> item(
+      int index,
+      String id,
+      String title,
+      String status, {
+      double progress = 0,
+      String phase = 'Waiting',
+      String message = '',
+      String outputUri = '',
+    }) => {
+      'index': index,
+      'video': {
+        'video_id': id,
+        'title': title,
+        'url': 'https://www.youtube.com/watch?v=$id',
+        'duration': id.isEmpty ? 0 : 19,
+      },
+      'status': status,
+      'progress': progress,
+      'speed': 0.0,
+      'eta': 0,
+      'phase': phase,
+      'message': message,
+      'output_uri': outputUri,
+    };
+
+    Future<void> emit(Map<String, Object?> event) async {
+      await tester.runAsync(() async {
+        nativeEvents!.add(event);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    await tester.pumpWidget(const PlaylistDownloaderApp());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    await tester.enterText(
+      find.byType(TextField),
+      'https://youtu.be/jNQXAC9IVRw',
+    );
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, 'Download'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(methodCalls.where((call) => call.method == 'preview'), isEmpty);
+    final startCall = methodCalls.singleWhere(
+      (call) => call.method == 'startDownloadUrl',
+    );
+    expect(startCall.arguments, {
+      'url': 'https://youtu.be/jNQXAC9IVRw',
+      'format': 'mp4',
+      'quality': 'Best available',
+      'skip_existing': true,
+    });
+
+    final placeholder = item(
+      1,
+      '',
+      'Reading link…',
+      'active',
+      phase: 'Reading link…',
+    );
+    await emit({
+      'type': 'queue_started',
+      'data': {
+        'items': [placeholder],
+      },
+    });
+    expect(find.text('DOWNLOADING'), findsOneWidget);
+    expect(find.text('Reading link…'), findsWidgets);
+    expect(find.text('0 of 1 video complete'), findsOneWidget);
+
+    await emit({
+      'type': 'item_update',
+      'data': {
+        ...placeholder,
+        'phase': 'Retrying in 4s (try 2)',
+        'message': 'ValueError: Temporary YouTube error',
+      },
+    });
+    expect(find.textContaining('Retrying in 4s (try 2)'), findsOneWidget);
+    expect(find.textContaining('Temporary YouTube error'), findsOneWidget);
+
+    final resolved = item(1, 'jNQXAC9IVRw', 'Me at the zoo', 'pending');
+    await emit({
+      'type': 'items_added',
+      'data': {
+        'items': [resolved],
+        'total': 1,
+      },
+    });
+    expect(find.text('Me at the zoo'), findsOneWidget);
+    expect(find.text('0 of 1 video complete'), findsOneWidget);
+
+    await emit({
+      'type': 'item_update',
+      'data': {
+        ...resolved,
+        'status': 'active',
+        'progress': 40.0,
+        'phase': 'Downloading',
+      },
+    });
+    expect(find.text('40%'), findsOneWidget);
+
+    await emit({
+      'type': 'item_update',
+      'data': {
+        ...resolved,
+        'status': 'completed',
+        'progress': 100.0,
+        'phase': 'Completed',
+        'output_uri': 'content://documents/me-at-the-zoo.mp4',
+      },
+    });
+    expect(find.text('1 of 1 video complete'), findsOneWidget);
+
+    await emit({
+      'type': 'queue_done',
+      'data': {'completed': 1},
+    });
+    expect(find.text('COMPLETED'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -528,7 +742,9 @@ void main() {
 
     expect(find.text('First video'), findsNothing);
     expect(
-      find.text('Preview a video or playlist to see its videos here.'),
+      find.text(
+        'Paste a link and tap Download. It keeps trying until the video is saved.',
+      ),
       findsOneWidget,
     );
     expect(find.text('1 of 1 video complete'), findsOneWidget);
